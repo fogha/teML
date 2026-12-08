@@ -18,7 +18,7 @@ export type TerminalDriverOptions = TerminalLifecycleOptions & {
 
 export type TerminalDriver = {
   paint(frame: ScreenFrame): void;
-  /** Complete, already-encoded output from a trusted renderer (no damage diff). */
+  /** Already-encoded full or partial output from a trusted renderer (no damage diff). */
   paintRendered(text: string): void;
   resize(): void;
   stop(): void;

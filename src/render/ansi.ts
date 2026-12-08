@@ -207,6 +207,7 @@ export const TERMINAL_CONTROL = {
   altScreenLeave: `${ESC}[?1049l`,
   hideCursor: `${ESC}[?25l`,
   showCursor: `${ESC}[?25h`,
+  eraseBelow: `${ESC}[J`,
   eraseLine: `${ESC}[2K`,
   /** The raw ESC byte itself, for hosts that need to *recognize* incoming
    *  escape sequences (arrow keys, mouse reports) in raw keyboard input —

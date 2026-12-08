@@ -13,18 +13,24 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-function app(options: InteractiveAppOptions = {}) {
+function app(
+  options: InteractiveAppOptions = {},
+  source = '::metric{id="cpu" value="0%"}\n::button{id="go" label="Go"}',
+  dimensions = { columns: 80, rows: 24 },
+) {
   const input = new PassThrough() as PassThrough & Partial<NodeJS.ReadStream>;
   const output = new PassThrough();
+  Object.assign(output, dimensions);
   input.setRawMode = vi.fn();
   let bytes = "";
   output.on("data", (chunk) => {
     bytes += chunk.toString();
   });
   const state = bindings();
-  const done = runInteractiveApp('::metric{id="cpu" value="0%"}\n::button{id="go" label="Go"}', {
+  const done = runInteractiveApp(source, {
     input,
     output,
+    width: dimensions.columns,
     state,
     format: "teml",
     ...options,
@@ -167,4 +173,121 @@ test("write failures during initial rendering reject after cleanup", async () =>
   await expect(runInteractiveApp("hello", { input, output })).rejects.toThrow("write failed");
   expect(input.setRawMode).toHaveBeenLastCalledWith(false);
   expect(input.listenerCount("data")).toBe(0);
+});
+
+test("patch mode paints only changed rows after startup", () => {
+  let context: InteractiveAppContext | undefined;
+  const host = app({
+    mode: "patches",
+    handlers: {
+      onReady(ctx) {
+        context = ctx;
+      },
+    },
+  });
+  expect(host.bytes()).toContain("\x1b[2J\x1b[H");
+
+  const before = host.bytes();
+  context!.update("cpu", { value: "50%" });
+  const patch = host.bytes().slice(before.length);
+  expect(patch).toContain("50%");
+  expect(patch).toContain("\x1b[2K");
+  expect(patch).not.toContain("\x1b[2J\x1b[H");
+  expect(patch).not.toContain("Go");
+
+  const beforeBinding = host.bytes();
+  host.state.cpu = "75%";
+  const bindingPatch = host.bytes().slice(beforeBinding.length);
+  expect(bindingPatch).toContain("75%");
+  expect(bindingPatch).not.toContain("\x1b[2J\x1b[H");
+  expect(bindingPatch).not.toContain("Go");
+});
+
+test("patch mode fully resynchronizes on resize", async () => {
+  const host = app({ mode: "patches" });
+  const before = host.bytes();
+  host.output.emit("resize");
+  await vi.waitFor(() => expect(host.bytes().length).toBeGreaterThan(before.length));
+  expect(host.bytes().slice(before.length)).toContain("\x1b[2J\x1b[H");
+});
+
+// Replay the host's screen controls on a small ASCII terminal, including bottom-row
+// scrolling and delayed wrap. This catches coordinate errors that byte matching misses.
+function terminalRows(bytes: string, columns: number, height: number): string[] {
+  const rows = Array<string>(height).fill("");
+  let row = 0;
+  let col = 0;
+  function newline() {
+    if (row === height - 1) {
+      rows.shift();
+      rows.push("");
+    } else row++;
+    col = 0;
+  }
+  for (const token of bytes.match(/\x1b\[[?;\d]*[A-Za-z]|[\s\S]/g) ?? []) {
+    if (token === "\x1b[2J") rows.fill("");
+    else if (token === "\x1b[J") rows.fill("", row);
+    else if (token === "\x1b[2K") rows[row] = "";
+    else if (token === "\x1b[H") {
+      row = 0;
+      col = 0;
+    } else if (token.startsWith("\x1b[")) {
+      if (token.endsWith("H")) {
+        const [r, c] = token.slice(2, -1).split(";").map(Number);
+        row = Math.min(height, r!) - 1;
+        col = c! - 1;
+      }
+    } else if (token === "\r") col = 0;
+    else if (token === "\n") newline();
+    else {
+      if (col === columns) newline();
+      rows[row] = rows[row]!.padEnd(col).slice(0, col) + token + rows[row]!.slice(col + 1);
+      col++;
+    }
+  }
+  return rows.map((line) => line.trimEnd());
+}
+
+test("a bottom-row patch stays aligned after startup and resize", async () => {
+  const host = app({ mode: "patches" }, 'Heading\n\n::metric{id="cpu" value="before"}\n\nTail', {
+    columns: 30,
+    rows: 4,
+  });
+  host.state.cpu = "after";
+  expect(terminalRows(host.bytes(), 30, 4)).toEqual(["Heading", "", "Metric", "after"]);
+  const before = host.bytes().length;
+  Object.assign(host.output, { columns: 24 });
+  host.output.emit("resize");
+  await vi.waitFor(() => expect(host.bytes().length).toBeGreaterThan(before));
+  host.state.cpu = "new";
+  expect(terminalRows(host.bytes().slice(before), 24, 4)).toEqual(["Heading", "", "Metric", "new"]);
+});
+
+test("growing and shrinking content moves a wrapped multiline footer without losing rows", () => {
+  let ctx!: InteractiveAppContext;
+  const source = ':::card{id="body"}\nSeed\n:::';
+  const host = app(
+    {
+      mode: "patches",
+      footer: "12345678901234567890wrapped\nHelp",
+      handlers: {
+        onReady(context) {
+          ctx = context;
+        },
+      },
+    },
+    source,
+    { columns: 20, rows: 14 },
+  );
+  const screen = () => terminalRows(host.bytes(), 20, 14);
+  const initial = screen();
+  expect(initial).toContain("wrapped");
+  ctx.append("body", "```\nOne\nTwo\nThree\n```");
+  const expanded = screen();
+  for (const word of ["One", "Two", "Three"])
+    expect(expanded.some((line) => line.includes(word))).toBe(true);
+  expect(expanded.filter((line) => line === "Help")).toHaveLength(1);
+  expect(expanded.indexOf("Help")).toBeGreaterThan(initial.indexOf("Help"));
+  ctx.replace("body", source);
+  expect(screen()).toEqual(initial);
 });

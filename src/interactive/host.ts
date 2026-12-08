@@ -17,7 +17,7 @@
 import { Diagnostics, type SanitizeOpts } from "../core/index.js";
 import stringWidth from "string-width";
 import { documentCompilers } from "../document/frontends.js";
-import { TERMINAL_CONTROL } from "../render/ansi.js";
+import { cursorTo, TERMINAL_CONTROL } from "../render/ansi.js";
 import { detectCapabilities, MIN_TERMINAL_WIDTH } from "../terminal/capabilities.js";
 import type { TerminalInputEvent } from "../terminal/client/input.js";
 import { createTerminalDriver, type TerminalDriver } from "../terminal/client/driver.js";
@@ -25,7 +25,7 @@ import { applyMetaRoles, loadTheme } from "../terminal/theme.js";
 import { InteractiveSession, type SessionLayoutConfig } from "./session.js";
 import { LatestResizeScheduler } from "./resize-scheduler.js";
 import { ATTACH_BINDING_SINK, bindings, type Bindings } from "./bindings.js";
-import type { Command, DocFormat, SessionEvent } from "./protocol.js";
+import type { Command, DocFormat, FrameMode, SessionEvent } from "./protocol.js";
 import { MAX_SCROLL_ROWS } from "./protocol.js";
 
 export {
@@ -125,6 +125,8 @@ export type InteractiveAppOptions = {
   footer?: string;
   /** Enable SGR mouse click-to-focus/activate. Default: true. */
   mouse?: boolean;
+  /** Full-screen paints or row-level incremental updates. Startup and resize always resync fully. Default: "full". */
+  mode?: FrameMode;
   input?: NodeJS.ReadableStream & Partial<NodeJS.ReadStream>;
   output?: NodeJS.WritableStream & Partial<NodeJS.WriteStream>;
   diags?: Diagnostics;
@@ -189,7 +191,13 @@ export async function runInteractiveApp(
   const liveResizeEnabled = options.width == null || options.width >= MIN_TERMINAL_WIDTH;
 
   const doc = documentCompilers[format].document(source, diags, { sanitize });
-  const session = new InteractiveSession(doc, { diags, layout, sanitize });
+  const session = new InteractiveSession(doc, {
+    diags,
+    layout,
+    sanitize,
+    frames: caps.colors === "none" ? "plain" : "ansi",
+    mode: options.mode,
+  });
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -202,6 +210,7 @@ export async function runInteractiveApp(
     const queued: Command[] = [];
     let dispatching = false;
     let resizePending = false;
+    let renderedRowCount = 0;
     const resizeScheduler = new LatestResizeScheduler((next) => {
       try {
         send({ type: "resize", width: next.width, height: next.height });
@@ -333,18 +342,48 @@ export async function runInteractiveApp(
       if (settled) return;
       switch (event.type) {
         case "frame": {
-          // In-process sessions never negotiate patches mode, so every frame
-          // here is a complete render.
-          if ("patches" in event) break;
-          // With format negotiation a frame may carry only one payload;
-          // fall back to whichever is present.
-          const preferred = caps.colors !== "none" ? event.ansi : event.plain;
           resizePending = false;
-          driver?.paintRendered(
-            TERMINAL_CONTROL.clearScreen +
-              (preferred ?? event.ansi ?? event.plain ?? "") +
-              (options.footer ? `\n${options.footer}\n` : ""),
-          );
+          let text: string;
+          let rowCount: number;
+          if ("patches" in event) {
+            rowCount = event.rows;
+            text = "";
+            // Clear the previous tail (including a wrapped footer) before new rows occupy it.
+            if (rowCount < renderedRowCount || (options.footer && rowCount > renderedRowCount)) {
+              text +=
+                cursorTo(Math.min(rowCount, renderedRowCount), 0) + TERMINAL_CONTROL.eraseBelow;
+            }
+            for (const patch of event.patches) {
+              text +=
+                cursorTo(patch.row, 0) +
+                TERMINAL_CONTROL.eraseLine +
+                (patch.ansi ?? patch.plain ?? "");
+            }
+          } else {
+            const frame = event.ansi ?? event.plain ?? "";
+            if (options.mode !== "patches") {
+              driver?.paintRendered(
+                TERMINAL_CONTROL.clearScreen +
+                  frame +
+                  (options.footer ? `\n${options.footer}\n` : ""),
+              );
+              break;
+            }
+            // A newline on the bottom row scrolls the screen and invalidates patch coordinates.
+            const rows = frame.replace(/\n$/, "").split("\n");
+            rowCount = rows.length;
+            text =
+              TERMINAL_CONTROL.clearScreen +
+              rows.map((row, index) => cursorTo(index, 0) + row).join("");
+          }
+          if (options.footer && (!("patches" in event) || rowCount !== renderedRowCount)) {
+            const reserved = reservedFooterRows(options.footer, outputTty.columns ?? caps.width);
+            if (rowCount + reserved <= (outputTty.rows ?? 24)) {
+              text += cursorTo(rowCount + 1, 0) + options.footer.replace(/\r?\n/g, "\r\n");
+            }
+          }
+          renderedRowCount = rowCount;
+          if (text) driver?.paintRendered(text);
           break;
         }
         case "change":
