@@ -1,38 +1,46 @@
 # teml-host
 
-Rust host library for the TeML interactive NDJSON protocol (`teml run`).
+Build an interactive terminal app in Rust with a TeML or HTML view. The crate
+starts the TeML engine, delivers widget events to your handlers, and paints
+the resulting frames with crossterm.
 
-TeML renders interactive documents and streams **commands in, events out** over
-line-delimited JSON. Your application owns the real terminal; this crate owns
-the boring parts: spawning the engine, typed protocol models, patch-applying
-frame reconstruction, and optional crossterm helpers.
+## Try the incident-handoff app
 
-## Install
+From a TeML checkout, with Node 20+, pnpm 10+, and stable Rust, run:
 
-> **Not on crates.io yet.** Publishing runs on a release tag and starts with
-> v0.3.0. Until that release lands, depend on a checkout with a `path` (or `git`)
-> dependency:
+```sh
+pnpm install --frozen-lockfile
+pnpm run build
+pnpm run demo:rust-host
+```
+
+In a terminal, the example opens a form with an affected service, severity,
+and operator summary. Tab moves between controls. Select Cancel to exit.
+
+## Add the host to a Rust project
+
+For an application next to a checkout named `teML`, add this path dependency
+to the application's `Cargo.toml`. Adjust the path for your directory layout.
 
 ```toml
 [dependencies]
-teml-host = { path = "../teml/crates/teml-host" }
+teml-host = { path = "../teML/crates/teml-host" }
 ```
 
-Once published, the same crate is a version dependency:
-
-```toml
-[dependencies]
-teml-host = "0.1"
-```
-
-Enable the default `terminal` feature for crossterm lifecycle/input helpers, or
-depend headlessly:
-
-```toml
-teml-host = { version = "0.1", default-features = false }
-```
+The default `terminal` feature supplies crossterm input and painting. For a
+headless host, add `default-features = false` to the dependency. Set `TEML_CLI`
+to the absolute path of the checkout's built `dist/cli/main.js`, or install the
+`teml` executable on `PATH`. See [engine discovery](#engine-discovery).
 
 ## Quick start
+
+Save this document as `form.teml` in the directory where you run the app:
+
+```teml
+::input{id="name" label="Name"}
+
+::button{id="submit" label="Save"}
+```
 
 Implement `App` and let the crate own the loop, the terminal, and painting:
 
@@ -219,11 +227,11 @@ cargo test -p teml-host
 ## Protocol version policy
 
 The wire protocol is versioned independently from crate semver. This crate
-tracks **protocol 1.3** (`PROTOCOL_MAJOR` / `PROTOCOL_MINOR`). **Major** bumps
+tracks **protocol 1.6** (`PROTOCOL_MAJOR` / `PROTOCOL_MINOR`). **Major** bumps
 are breaking; **minor** bumps are additive and capability-gated. Discovery
 metadata on full/resync frames includes:
 
-- `protocol: { major: 1, minor: 3 }`
+- `protocol: { major: 1, minor: 6 }`
 - `capabilities: ["patches", "scroll", "update", "documentMutations", …]`
 
 Typed models preserve unknown frame fields (`Frame::extra`) and map unknown event

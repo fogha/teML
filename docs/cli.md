@@ -1,33 +1,28 @@
 # TeML CLI reference
 
-Install the prebuilt package from the latest GitHub Release:
+Use the CLI to render a document, convert it, or browse it in a terminal. Install the [prebuilt GitHub release](https://github.com/fogha/teML/releases/latest) with Node.js 20+ and pnpm 10+.
 
 ```bash
 pnpm add --global https://github.com/fogha/teML/releases/latest/download/teml.tgz
+teml --version
 ```
 
-This downloads the packaged runtime only, not the repository or development
-dependencies. Requires Node 20 or newer and pnpm 10 or newer.
-
-After installation, `teml --help` gives an overview and
-`teml help <command>` gives detailed behavior and examples for one command.
+Run `teml --help` to list commands and `teml help <command>` for flags and examples in the installed version. For a runnable first example, follow the [deploy report tutorial](tutorial.md).
 
 ## Commands
 
 | Command | Description |
 | --- | --- |
-| `teml demo` | Render the built-in showcase; no input file or network needed |
-| `teml [file]` | Default: same as `view` |
-| `teml view [file]` | One-shot render to stdout (ANSI when capable; pipe-safe) |
-| `teml read <file\|directory>` | Full-screen Reader: scroll, links, search, TOC, and confined file browsing (TTY required) |
+| `teml demo` | Print the bundled deploy report |
+| `teml [file]` | Render a document with the default command, `view` |
+| `teml view [file]` | Render once to stdout, with colors on a capable terminal |
+| `teml read <file\|directory>` | Open the full-screen Reader for search, navigation, and local file browsing (TTY required) |
 | `teml convert [file]` | Convert to another format (`--to`) |
 | `teml inspect [file]` | Dump AST, tokens, or render tokens |
 | `teml render [file]` | Deterministic plain snapshot (`--width`) |
-| `teml run [file]` | Run an interactive session: NDJSON commands in on stdin, NDJSON events out on stdout — see `docs/interactive-protocol.md` |
+| `teml run [file]` | Exchange newline-delimited JSON commands and events with a host program. [Protocol reference](interactive-protocol.md) |
 
-For commands other than `read`, `file` may be `-` or omitted to read
-**stdin**. Reader reserves stdin for keyboard input and therefore requires a
-file or directory path plus a controlling TTY.
+`view`, `convert`, `inspect`, and `render` accept document input on stdin. Omit the file or pass `-`. With `run`, pass the document as a file to keep stdin available for host commands. The Reader uses stdin for keyboard input and takes a file or directory path.
 
 ## Exit codes
 
@@ -92,14 +87,12 @@ Hosts should also forward debounced terminal size changes as
 preserves widget state, and returns a complete resynchronization frame before
 patch delivery resumes.
 
-Interactive documents may contain buttons, single-line inputs, checkboxes,
-radio groups, fixed or auto-growing textareas, and bounded `:::scroll` regions. Hosts
-forward wheel/trackpad movement as coalesced
+The [v0.2.1 release](https://github.com/fogha/teML/releases/tag/v0.2.1) speaks protocol 1.3 and supports buttons, inputs, checkboxes, radio groups, fixed-height textareas, and bounded `:::scroll` regions. The current checkout also supports auto-growing textareas, forms, and canvas drawing. Check the capabilities advertised by your engine before using these features.
+
+Hosts forward wheel/trackpad movement as coalesced
 `{"type":"scroll","rows":3}` commands (positive down); reference hosts fall
 back to PageUp/PageDown when an older engine does not advertise `scroll`.
-Protocol 1.3 hosts may also send capability-gated `replace`, `append`, and
-`remove` commands for addressable containers; these are document mutations,
-not row patch frames.
+Protocol 1.3 hosts may also send `replace`, `append`, and `remove` commands when the engine advertises them. These commands change the document and trigger a new frame.
 
 ## Reader
 
@@ -118,56 +111,39 @@ See [reader.md](reader.md) for the complete keymap and security behavior.
 
 ## Examples
 
+### Use your own files
+
+These commands use `status.html` and `status.teml` from the [tutorial](tutorial.md). Run the Reader in a terminal. The other commands also work with redirected output.
+
 ```bash
-# Verify the installation with the built-in showcase
-teml demo
-
-# View TeML (default command)
-teml report.teml
-
-# Full-screen Reader
-teml read README.md
-teml read docs/
-
-# Service command-center demo (TeML + synchronized HTML)
-teml view examples/markup/service-command-center.teml --theme dark --width 100
-teml view examples/markup/service-command-center.html --width 100
-pnpm run demo:command-center
-
-# Plain pipe-friendly output
-teml examples/markup/demo.teml --no-color | less
-
-# Convert HTML → TeML
-teml convert page.html --from html --to teml > page.teml
-
-# Markdown round-trip check
-teml convert README.md --from markdown --to teml
-
-# Deterministic snapshot for tests
-teml render examples/markup/demo.teml --width 80 > out.txt
-
-# Linear accessibility output
-teml convert examples/markup/demo.teml --to speech
-
-# Debug parse/layout timings
-teml view examples/markup/demo.teml --debug
-
-# Stdin
-curl -sL https://example.com/doc.html | teml view --from html --width 100
-cat report.teml | teml --no-color
-
-# Interactive session: NDJSON commands in, NDJSON events out (see docs/interactive-protocol.md)
-printf '%s\n' '{"type":"char","char":"hi"}' '{"type":"resize","width":40,"height":20}' \
-  '{"type":"key","key":"end"}' '{"type":"key","key":"pageDown"}' \
-  '{"type":"key","key":"tab"}' '{"type":"exit"}' \
-  | teml run form.teml --width 60 --height 20 --frames plain --mode patches
-
-# Interactive examples (require a real TTY)
-pnpm run demo:interactive
-pnpm run demo:log-viewer
-pnpm run demo:settings
-pnpm run demo:rust-host
+teml view status.html --theme dark
+teml read status.teml
+teml convert status.html --to speech
+teml inspect status.teml --tokens
+teml render status.teml --width 40 > report.txt
+teml view status.html --debug
 ```
+
+For an HTML fragment from stdin, specify the input format explicitly. This example uses a POSIX shell.
+
+```bash
+printf '%s\n' '<h1>Deploy status</h1>' | teml view --from html --width 40
+```
+
+### Inspect an interactive session
+
+In a POSIX shell, create a one-field document and send it a keystroke followed by an exit command.
+
+```bash
+printf '%s\n' '::input{id="name" label="Name"}' > form.teml
+printf '%s\n' '{"type":"char","char":"A"}' '{"type":"exit"}' | teml run form.teml --width 60 --height 20 --frames plain --mode patches
+```
+
+Read stdout one JSON object per line. Look for a `change` event with `id` set to `name` and `value` set to `A`.
+
+### Run repository demos
+
+From the root of a built checkout, `pnpm run demo:command-center` renders the service dashboard and `pnpm run demo:settings` opens a keyboard-driven form. For prerequisites and the full list, see the [example catalog on GitHub](https://github.com/fogha/teML/blob/main/examples/README.md).
 
 When the document exceeds the reported height, frames carry viewport metadata
 and contain only visible rows. Pointer coordinates are frame-relative and
@@ -180,7 +156,7 @@ viewport/patch invariants, and host guidance.
 
 | Variable | Effect |
 | --- | --- |
-| `NO_COLOR` | Disables color (also honored when set) |
+| `NO_COLOR` | A nonempty value disables color |
 | `COLORTERM=truecolor` | Prefer 24-bit color |
 | `COLUMNS` | Fallback width when not a TTY |
 

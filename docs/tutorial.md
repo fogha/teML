@@ -1,83 +1,66 @@
-# Your first terminal document in 5 minutes
+# Render your first terminal document
 
-This tutorial uses the prebuilt GitHub Release. You do not need to clone or
-build the repository.
+Turn a small HTML deploy report into a terminal view, then open the same report in TeML’s keyboard-driven Reader. This walkthrough uses the CLI from the [GitHub release](https://github.com/fogha/teML/releases/latest).
 
-## 1. Install (1 min)
+## Install and try the demo
 
-Requires Node 20 or newer and pnpm 10 or newer:
+Install the CLI with Node.js 20+ and pnpm 10+. Then run the built-in demo.
 
 ```bash
 pnpm add --global https://github.com/fogha/teML/releases/latest/download/teml.tgz
 teml --version
-```
-
-## 2. See TeML immediately (30 sec)
-
-```bash
 teml demo
 ```
 
-The built-in showcase needs no file or network connection. It demonstrates
-cards, alerts, key/value summaries, tables, roles, and width-aware layout.
+The demo prints a deploy report with a summary card and a service table. To see how it looks in a plain-text log, run `teml demo --ascii --no-color`.
 
-Try the fallback behavior used by logs and pipelines:
+## Render a status page
 
-```bash
-teml demo --ascii --no-color
-```
+In an empty directory, save the following as `status.html`. The heading and alert use HTML. The `data-teml` attributes give the metric its label and value.
 
-## 3. Render HTML (1 min)
-
-Create a small status page:
-
-```bash
-cat > /tmp/status.html <<'HTML'
+```html
 <h1>Deploy status</h1>
 <div class="alert alert-success">Production is healthy.</div>
 <div data-teml="metric" data-label="Availability" data-value="99.99%"></div>
-HTML
-
-teml /tmp/status.html
 ```
 
-TeML maps semantic HTML and supported Bootstrap-style classes into terminal
-layout. Scripts, unsafe links, and control characters are neutralized.
-
-## 4. Convert instead of render (1 min)
+Run this command from the directory containing the file.
 
 ```bash
-teml convert /tmp/status.html --to teml > /tmp/status.teml
-teml convert /tmp/status.html --to speech
-teml inspect /tmp/status.html --tokens
+teml view status.html --width 40 --ascii --no-color
 ```
 
-`convert` supports TeML, Markdown, plain text, semantic speech text, and the
-normalized JSON AST.
+```text
+DEPLOY STATUS
+========================================
 
-## 5. Open the Reader (1 min)
+| [OK]
+| Production is healthy.
+
+Availability
+99.99%
+```
+
+## Convert the report and browse it
 
 ```bash
-teml read /tmp/status.teml
+teml convert status.html --to teml > status.teml
+teml read status.teml
 ```
 
-Use arrow keys or `j`/`k` to scroll, `/` to search, `t` for the table of
-contents, `?` for complete help, and `q` to quit. Reader requires a real
-terminal.
+The first command saves editable markup. Open `status.teml` in your editor and you’ll find the metric written as `::metric{label="Availability" value="99.99%"}`. The second command opens the report in a terminal. Press `/` and type `healthy` to search, then press Escape to leave search and `q` to quit.
 
-## Useful help
+Use the speech format for linear text suitable for a screen reader or script.
 
 ```bash
-teml --help
-teml help view
-teml help read
-teml help convert
-teml help run
+teml convert status.html --to speech
 ```
 
-## Next steps
+The output ends with `Metric: Availability: 99.99%.`
 
-- Read [spec.md](./spec.md) for TeML syntax
-- Read [cli.md](./cli.md) for every command and flag
-- Read [interactive-protocol.md](./interactive-protocol.md) to build CLI apps
-- Read [theming.md](./theming.md) to customize terminal output
+## Where to go next
+
+- Use more document elements, including tables and cards. [TeML syntax](spec.md)
+- Browse a directory and follow links. [Reader keys and navigation](reader.md)
+- Choose an output format, inspect tokens, or set a theme. [CLI reference](cli.md)
+- Add input fields and handle button presses from your program. [Interactive host guide](interactive-protocol.md)

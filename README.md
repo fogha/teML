@@ -1,300 +1,147 @@
+<img src="docs/images/teml-logo.jpg" width="120" height="120" alt="teML logo">
+
 # TeML — Terminal Markup Language
 
-[![Discord](https://img.shields.io/badge/Discord-Join_the_server-5865F2?logo=discord&logoColor=white)](https://discord.gg/xGxyM7Nah)
+Build terminal UIs with markup. Write a form in HTML, handle its buttons in
+JavaScript, Go, Python, or Rust, and let TeML manage layout, keyboard focus,
+and redraws. You can also print a TeML, Markdown, or HTML report straight to
+stdout. [See the terminal demos](#demo-gallery)
 
-Build readable terminal documents and interactive CLI interfaces from **TeML**,
-**Markdown**, or semantic **HTML**.
-
-- **Render a document:** print a file once with `teml view`.
-- **Browse documentation:** use `teml read` for full-screen search and navigation.
-- **Build an interactive app:** supply a view and event handlers through the Node,
-  Rust, Go, or Python host library. TeML handles layout, input, and terminal painting.
-
-This README describes the current source. Published releases may have fewer
-features; use [the source setup below](#explore-the-examples) to try the latest examples.
-
-## Demo gallery
-
-Terminal captures rendered from the demos' actual ANSI output. Click an image
-for the full-size view. Run these commands after [building the checkout](#explore-the-examples).
-
-| Demo                                                                                                                                                                       | Preview                                                                                                                                                                                       |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Service dashboard** — metrics, progress bars, cards, and a service-health table. Sample data; the image shows the upper section.<br><br>`pnpm run demo:command-center`   | [<img src="docs/images/dashboard.png" width="480" alt="Service dashboard with four metrics, colored resource bars, two status cards, and a service-health table">](docs/images/dashboard.png) |
-| **Streaming chat** — rich responses, an editable composer, and compact Send/New chat actions. Captured with the local mock response.<br><br>`pnpm run demo:chat -- --mock` | [<img src="docs/images/chat.png" width="480" alt="Mock chat response with headings, a list, a code sample, and the message composer with Send and New chat buttons">](docs/images/chat.png)   |
-| **Snake** — a keyboard-controlled canvas game rendered with terminal half-blocks. Shown paused.<br><br>`pnpm run demo:snake-prototype`                                     | [<img src="docs/images/snake.png" width="480" alt="Paused Snake game with a green snake, red food, a checkerboard canvas, score, and keyboard hints">](docs/images/snake.png)                 |
-
-## Install
-
-Requires **Node ≥ 20** and **pnpm ≥ 10**. Install the prebuilt package attached to
-the [latest GitHub Release](https://github.com/fogha/teML/releases/latest):
-
-```bash
-pnpm add --global https://github.com/fogha/teML/releases/latest/download/teml.tgz
-teml --version
-```
-
-To pin a release, use its full asset URL, for example
-`https://github.com/fogha/teML/releases/download/v0.2.1/teml.tgz`.
-These instructions use release assets and do not depend on npm registry publication.
-
-### Host libraries
-
-To drive a terminal interface from your own program, add the host library for your
-language. Each one speaks the same protocol to the same engine, so the same
-document works from any of them:
-
-```bash
-go get github.com/fogha/teml/hosts/go            # Go — resolves from the repository
-```
-
-For checkout-based Rust and Python installation, see the
-[Rust host guide](crates/teml-host/README.md) and
-[Python host guide](hosts/python/README.md). The
-[Go host guide](hosts/go/README.md) covers its API and engine discovery.
-
-Rust, Go, and Python hosts start a separate TeML engine: install the CLI above
-or point the host at a built checkout. Node apps instead use `teml/interactive`
-from their application's local dependency and run the engine in-process; they
-do not need a separate global CLI installation.
+<a id="install"></a>
 
 ## Quick start
 
-```bash
-teml demo                         # built-in showcase; no files or network needed
-teml path/to/document.md          # render TeML, Markdown, or HTML once
-teml read path/to/docs/           # full-screen Reader: search, links, and TOC
+With Node.js 20+ and pnpm 10+ installed, run the published CLI:
+
+```sh
+pnpm add --global https://github.com/fogha/teML/releases/latest/download/teml.tgz
+teml demo
 ```
 
-Run `teml --help` for an overview or `teml help <command>` for detailed
-behavior, options, keys, and examples. The complete reference is in
-[docs/cli.md](docs/cli.md).
+Look for **DEPLOY REPORT**, a summary of 12 updated containers, and a warning
+about a slow replica. The sample data ships with the CLI. Try
+`teml demo --ascii --no-color` to see how the report looks in a log.
+[Make your first report](docs/tutorial.md) · [GitHub releases](https://github.com/fogha/teML/releases)
 
-`view` prints output and exits; it does not activate buttons or text fields.
-`read` requires a real terminal. `teml run` is the NDJSON protocol endpoint for
-host programs, not a keyboard-driven app on its own. To try editable forms,
-run [one of the interactive examples](#explore-the-examples).
+This service dashboard uses TeML metrics, progress bars, and a table. The
+capture shows the upper section with sample data. [View the markup](examples/markup/service-command-center.teml) · [Run the dashboard](#explore-the-examples)
 
-## Library API
-
-Install the same GitHub Release locally in your application:
-
-```bash
-pnpm add https://github.com/fogha/teML/releases/latest/download/teml.tgz
-```
-
-The snippets below use JavaScript modules. Save them as `.mjs` files and run
-them with `node`, or use a project with `"type": "module"`. Interactive snippets
-require a real terminal. For APIs not yet included in a release, build a checkout
-and install it into your application with `pnpm add /absolute/path/to/teML`.
-
-```js
-import { Diagnostics, parseTeml, serializeTeml } from "teml";
-
-const document = parseTeml("# Deploy report\n", new Diagnostics());
-console.log(serializeTeml(document));
-```
-
-The package root also exports Markdown/HTML frontends, the shared `TDoc` types,
-layout, renderers, capabilities, and themes. A separate `teml/interactive`
-entry point exports `runInteractiveApp` for building interactive
-(button/input/checkbox/radio/textarea/scroll-region) CLI apps in Node without
-a subprocess — see
-[docs/interactive-protocol.md](docs/interactive-protocol.md#in-process-node-alternative-runinteractiveapp).
-
-`teml/interactive` also exports `bindings()` — an id-keyed binding object that
-lets the host reflect a variable change into a live `::metric`/`::progress`
-widget just by assigning to it:
-
-```js
-import { bindings, runInteractiveApp } from "teml/interactive";
-
-const state = bindings();
-await runInteractiveApp(
-  `::metric{id="cpu" value="0%"}
-
-::button{id="refresh" label="Refresh"}
-
-::button{id="quit" label="Quit"}`,
-  {
-    format: "teml",
-    state,
-    handlers: {
-      onClick(id, _values, ctx) {
-        if (id === "refresh") state.cpu = "99%"; // → update{id:"cpu", props:{value:"99%"}}
-        if (id === "quit") ctx.exit();
-      },
-    },
-  },
-);
-```
+[<img src="docs/images/dashboard.png" width="560" alt="Service dashboard with four metrics, resource bars, and a service-health table">](docs/images/dashboard.png)
 
 ## Build a CLI interface with HTML
 
-Use semantic HTML as the view, ordinary JavaScript as the controller, and TeML
-as the terminal runtime:
+In a Node project, install TeML as a local dependency:
+
+```sh
+pnpm add https://github.com/fogha/teML/releases/latest/download/teml.tgz
+```
+
+Save this as `service.mjs`:
 
 ```js
 import { runInteractiveApp } from "teml/interactive";
 
 const values = await runInteractiveApp(
-  `<h2>Release note</h2>
-   <label for="stable">Stable</label>
-   <input id="stable" type="radio" name="channel" value="stable" checked>
-   <label for="preview">Preview</label>
-   <input id="preview" type="radio" name="channel" value="preview">
-   <label for="notes">Notes</label>
-   <textarea id="notes" rows="3"></textarea>
-   <button id="save">Save release note</button>`,
+  `<label for="service">Service name</label>
+   <input id="service">
+   <button id="done">Done</button>`,
   {
     handlers: {
-      onClick(id, _values, ctx) {
-        if (id === "save") ctx.exit();
+      onClick(id, _values, app) {
+        if (id === "done") app.exit();
       },
     },
   },
 );
 
-console.log(`Saved ${values.channel}: ${values.notes}`);
+console.log("Service:", values.service);
 ```
 
-Inputs, textareas, radio groups, checkboxes, buttons, bounded scroll regions,
-inline validation, keyboard focus, mouse clicks, and terminal cleanup are handled
-by TeML. HTML is mapped to terminal widgets; browser CSS and scripts do not run.
-Save in this example returns the values to JavaScript; your code decides whether
-to write them to a file or service. See
-[`examples/apps/settings/app.mjs`](examples/apps/settings/app.mjs) for a complete app.
-
-Use Tab/Shift+Tab to move between controls, Space to select a radio option or
-toggle a checkbox, and Enter to activate a button. Enter adds a newline in a
-textarea; Ctrl+Enter advances focus. Ctrl+C exits and restores the terminal.
-While typing, input and textarea text stays plain with a caret and focus marker.
-An untouched default selected for replacement is highlighted until you type or
-collapse the selection with an arrow key. See [the theming guide](docs/theming.md)
-for button and selection styles.
+Run `node service.mjs` in a terminal. Type `worker`, press Tab to focus **Done**,
+then Enter. The app returns to the shell and prints `Service: worker`. Your code
+receives the field values and decides what to do with them. The same view can
+also be driven by a [Go](hosts/go/README.md), [Python](hosts/python/README.md),
+or [Rust](crates/teml-host/README.md) host through the TeML engine.
 
 ## Explore the examples
 
-Examples live in the repository. With Node ≥ 20 and pnpm ≥ 10 installed:
+The CLI demo and Node example above work with the published v0.2.1 package.
+The gallery below shows apps from this checkout. To run them, build the
+repository with Node.js 20+ and pnpm 10+:
 
-```bash
+```sh
 git clone https://github.com/fogha/teML.git
 cd teML
-pnpm install
+pnpm install --frozen-lockfile
 pnpm run build
+pnpm run demo:command-center
 ```
 
-Then choose a demo. Interactive demos require a real terminal:
+### Demo gallery
 
-```bash
-pnpm run demo:settings      # editable profile with inline validation and Save/Cancel
-pnpm run demo:chat -- --mock # simulated streaming chat; no API key or network needed
-pnpm run demo:command-center # render a static TeML dashboard
-pnpm run demo:interactive   # widget mechanics: radio, textarea, bounded scroll
-pnpm run demo:snake-prototype # keyboard-controlled canvas game
-```
+#### Neon Racer
 
-For a pipe-friendly chat preview, run
+Run `pnpm run demo:neon-racer` in a color terminal of at least 64×20. Steer
+with A/D or the arrow keys, press Space to boost, and Q to quit. [View the app](examples/apps/neon-racer/)
+
+[<img src="docs/images/neon-racer.png" width="560" alt="Cyan player car and traffic on a neon track rendered in terminal cells">](docs/images/neon-racer.png)
+
+#### Streaming chat
+
+Run `pnpm run demo:chat -- --mock` and send a message to see a local response
+stream into the conversation. Mock mode works without credentials. [View the app](examples/apps/chat/)
+
+[<img src="docs/images/chat.png" width="460" alt="Chat response with formatted code and an editable message composer">](docs/images/chat.png)
+
+#### Snake
+
+Run `pnpm run demo:snake-prototype` for a smaller canvas example. Use WASD or
+the arrow keys to steer and P to pause. [View the app](examples/apps/snake/)
+
+[<img src="docs/images/snake.png" width="460" alt="Paused Snake game showing the snake, food, and keyboard controls">](docs/images/snake.png)
+
+For editable fields, validation, and Save/Cancel actions, run
+`pnpm run demo:settings`. For a chat preview in a pipeline, run
 `pnpm run demo:chat -- --mock --once "Hello"`.
-The [example catalog](examples/README.md) lists every demo and its entry point.
-
-`pnpm run demo:go-host`, `pnpm run demo:python-host`, and
-`pnpm run demo:rust-host` require Go 1.23+, Python 3.11+, and stable Rust,
-respectively. These hosts all render the same
-[HTML view](hosts/go/examples/incident-handoff/view.html) — a labelled
-input, a radio group, a textarea, a bounded scroll region, a checkbox, and two
-buttons — with no UI code and no TeML-specific markup in any of the three. Each
-host only decides what happens when an event arrives. `demo:chat` needs no API
-key with `--mock`; set `DEEPSEEK_API_KEY` to talk to a real model.
-
-The interactive host displays negotiated protocol/version state and switches
-its key hints when a bounded scroll region has focus.
+[All examples and prerequisites](examples/README.md) · [Capture details](docs/images/README.md)
 
 ## Documentation
 
-| Doc                                                            | Contents                                                              |
-| -------------------------------------------------------------- | --------------------------------------------------------------------- |
-| [docs/spec.md](docs/spec.md)                                   | Format specification (directives, security, conformance)              |
-| [docs/cli.md](docs/cli.md)                                     | CLI reference (commands, flags, exit codes)                           |
-| [docs/reader.md](docs/reader.md)                               | Full-screen Reader keymap, navigation security, and terminal recovery |
-| [docs/interactive-protocol.md](docs/interactive-protocol.md)   | App-host commands, events, frame negotiation, and patches             |
-| [docs/architecture.md](docs/architecture.md)                   | Engine boundaries, state ownership, bindings, and distribution        |
-| [docs/host-porting-playbook.md](docs/host-porting-playbook.md) | Contract and conformance steps for porting a host to a new language   |
-| [docs/maintenance.md](docs/maintenance.md)                     | Open findings, refactoring priorities, and verification evidence      |
-| [docs/product.md](docs/product.md)                             | Product direction: release themes, non-goals, adoption metrics        |
-| [docs/theming.md](docs/theming.md)                             | Themes, roles, ASCII/color fallbacks                                  |
-| [docs/tutorial.md](docs/tutorial.md)                           | 5-minute first conversion walkthrough                                 |
-| [examples/README.md](examples/README.md)                       | Demo commands, prerequisites, and app locations                       |
-| [CONTRIBUTING.md](CONTRIBUTING.md)                             | Dev setup, testing, and PR expectations                               |
-| [CHANGELOG.md](CHANGELOG.md)                                   | Release history                                                       |
+| I want to… | Start here |
+| --- | --- |
+| Turn HTML into a terminal report | [First document tutorial](docs/tutorial.md) |
+| Print, convert, or inspect a file | [CLI commands and flags](docs/cli.md) |
+| Browse a documentation directory | [Reader controls, search, and links](docs/reader.md) |
+| Write TeML or customize terminal colors | [Markup and directives](docs/spec.md) · [Themes and roles](docs/theming.md) |
+| Update a metric or handle a form in Node | [In-process API](docs/interactive-protocol.md#in-process-node-alternative-runinteractiveapp) · [Settings example](examples/apps/settings/app.mjs) |
+| Drive the engine from another process | [Interactive protocol](docs/interactive-protocol.md) · [Host porting guide](docs/host-porting-playbook.md) |
+| Understand how parsing, layout, and rendering fit together | [Architecture](docs/architecture.md) |
 
-## Pipeline
+`teml view` prints once. `teml read` opens an interactive document reader.
+`teml run` exchanges newline-delimited JSON with a host that owns the terminal.
+Markup describes the view. Application actions run in the host, and HTML scripts
+and browser CSS are ignored.
 
-```text
-.teml ──► remark/unified ──┐
-.md   ──► remark/gfm     ├──► TDoc AST ──► normalize ──► layout ──► ansi / plain ──► stdout
-.html ──► parse5/readability ┘              ▲
-                                            └── sanitize.ts at every ingestion point
+The reference guides describe the source tree. For features such as live
+`bindings()` and canvas animation, use a built checkout. For the published CLI,
+run `teml help <command>` or read the [v0.2.1 documentation](https://github.com/fogha/teML/tree/v0.2.1/docs).
+
+### Library API
+
+For scripts that process documents, import the parser and serializer from
+`teml`. The same local dependency used for the form above supports this
+round trip:
+
+```js
+import { Diagnostics, parseTeml, serializeTeml } from "teml";
+
+const report = parseTeml("# Deploy report\n", new Diagnostics());
+console.log(serializeTeml(report));
 ```
 
-## Features (v1)
+## Community and development
 
-**TeML:** YAML frontmatter · CommonMark + GFM · `:success/:warning/:error/:info/:muted/:highlight/:kbd` spans · GFM `~~strike~~` · `:::card`, alerts, `:::grid`, `:::details`, `:::figure` · `::kv`, `::metric`, `::progress`, `::event`, `::image`, `::break` · footnotes · definition lists · nested directives · custom frontmatter roles.
-
-**Forms (under `teml run`):** `:::form` grouping · `::button{submit}` emitting one atomic `submit` event · `required`/`pattern`/`minLength`/`maxLength` validation with inline `role=error` feedback · `::input{… mask}` for masked values, including HTML `<input type="password">`.
-
-**Markdown:** CommonMark + GFM import/export with documented lossy mapping for TeML-only constructs.
-
-**HTML:** Readability extraction · semantic element map · `data-teml` bridge for grid/metric/progress/event · native `<progress>`, `<details>`, `<figure>`, `<mark>`, `<del>`, `<kbd>` · Bootstrap profile · hostile content stripped · `teml view page.html` and stdin.
-
-**Terminal:** JSON themes (`dark`, `light`, `mono`, `auto`) · Unicode/ASCII borders · OSC 8 hyperlinks with `--show-urls` fallback · `NO_COLOR` · piped auto-plain · width 20–∞ · CJK/emoji cell widths.
-
-## Security
-
-1. All strings sanitized at ingestion (`src/core/sanitize.ts`).
-2. Only `src/render/ansi.ts` emits escape sequences (CI enforced).
-3. Links: `http`/`https`/`mailto`/relative; `file:` only with `--allow-file-links`; `--base` confinement.
-4. No execution semantics in the format.
-
-## Repository layout
-
-```text
-teml/
-├── src/core/          AST, normalize, sanitize, diagnostics, tokens
-├── src/teml/          TeML parse/serialize (remark + directives)
-├── src/markdown/      Markdown interop
-├── src/html/          HTML parse, extract, map, profiles
-├── src/layout/        Width-aware layout (tables, cards, lists, …)
-├── src/interactive/   Session state, protocol, Node host, bindings
-├── src/reader/        Full-screen document navigation
-├── src/render/        ansi (sole ESC emitter) + plain
-├── src/terminal/      capabilities, themes (JSON)
-├── src/cli/           Commander CLI
-├── crates/teml-host/  Rust host library
-├── hosts/             Go and Python host libraries
-├── examples/          App demos, static markup, and reference hosts
-├── fixtures/          Markup, protocol, and fake-engine conformance inputs
-├── tests/             snapshots, security, CLI subprocess, perf gates
-└── docs/              spec, CLI, theming, tutorial
-```
-
-## Performance targets
-
-CI benchmarks (see `tests/perf/benchmark.test.ts`):
-
-- 1,000-block parse + layout + render: **< 100 ms** median
-- CLI `--version` application overhead above the host Node startup: **< 15 ms**
-
-The intended absolute cold-start target is 50 ms; on hosts where starting an empty
-Node process already exceeds that value, the suite reports both the wall time and
-baseline rather than attributing runtime startup cost to TeML. Heavy HTML
-dependencies are lazy-loaded so TeML-only paths stay fast.
-
-## Community
-
-Join the [TeML Discord server](https://discord.gg/xGxyM7Nah) for development
-discussion, questions, and contributions.
-
-## License
-
-[MIT](LICENSE)
+Ask questions on [Discord](https://discord.gg/xGxyM7Nah) or report a
+[GitHub issue](https://github.com/fogha/teML/issues). For development setup,
+tests, and benchmarks, see [Contributing](CONTRIBUTING.md).
+[Changelog](CHANGELOG.md) · [Product direction](docs/product.md) · [Maintenance](docs/maintenance.md) · [MIT license](LICENSE)

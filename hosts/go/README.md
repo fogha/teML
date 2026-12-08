@@ -1,6 +1,34 @@
 # TeML Go host library
 
-Framework-neutral Go bindings for driving [`teml run`](../../docs/interactive-protocol.md) over NDJSON stdio (protocol **1.3**). The host owns the real terminal; TeML owns parsing, layout, hit-testing, and rendering.
+Build an interactive terminal app in Go with a TeML or HTML view. The host
+runs the TeML engine as a subprocess, paints its frames, and sends widget
+events to your Go handlers. This checkout supports protocol 1.6.
+
+## Try the incident-handoff app
+
+From a TeML checkout, with Node 20+, pnpm 10+, and Go 1.23+, run:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm run build
+pnpm run demo:go-host
+```
+
+In a terminal, the example opens a form with an affected service, severity,
+and operator summary. Tab moves between controls. Select Cancel to exit.
+
+## Add the host to a Go project
+
+Run this from the directory containing your application's `go.mod`:
+
+```sh
+go get github.com/fogha/teml/hosts/go/app
+```
+
+Import `github.com/fogha/teml/hosts/go/app` for the handler API. Install the
+`teml` executable on `PATH`, or set `TEML_CLI` to the absolute path of a built
+checkout's `dist/cli/main.js`. The engine advertises its supported protocol
+features in the first frame. See the [protocol reference](../../docs/interactive-protocol.md).
 
 ## Layout
 
@@ -26,50 +54,46 @@ Discovery order (first match wins):
 
 `ResolvedEngine.Diagnostics()` records program, path, source, and `--version`. Missing engines return an error; contract tests **fail** instead of skipping.
 
-## Install
-
-```sh
-go get github.com/fogha/teml/hosts/go
-```
-
-This is the host library only; it drives a TeML engine that it locates at runtime
-(see [Engine resolution](#engine-resolution)).
-
-## Quick start
-
-Build the Node engine from the repo root, then run the incident-handoff example:
-
-```sh
-pnpm run build          # from repo root
-cd hosts/go
-go test ./...
-go run ./examples/incident-handoff
-```
-
-Point at a specific CLI artifact:
-
-```sh
-export TEML_CLI=/path/to/dist/cli/main.js
-go test ./...
-```
-
 ## Handler API (`app`)
 
-Supply handlers and let the package own the loop, the terminal, and painting:
+In your Go project's directory, save this form as `view.html`:
+
+```html
+<label for="name">Name</label>
+<input id="name" />
+<button id="submit">Save</button>
+```
+
+Save the following as `main.go` and run `go run .` in a terminal. Enter a name,
+press Tab, and press Enter on Save to print the value.
 
 ```go
-opts, err := app.ForTerminal("view.html")
-if err != nil {
-    return err
-}
+package main
 
-values, err := app.Run(opts, app.Handlers{
-    OnClick: func(id string, values app.Values, ctx *app.Context) {
-        if id == "submit" {
-            ctx.Exit()
-        }
-    },
-})
+import (
+    "fmt"
+    "log"
+
+    "github.com/fogha/teml/hosts/go/app"
+)
+
+func main() {
+    opts, err := app.ForTerminal("view.html")
+    if err != nil {
+        log.Fatal(err)
+    }
+    values, err := app.Run(opts, app.Handlers{
+        OnClick: func(id string, values app.Values, ctx *app.Context) {
+            if id == "submit" {
+                ctx.Exit()
+            }
+        },
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(values["name"])
+}
 ```
 
 `Run` spawns the engine, holds raw mode for the session, paints every frame, and

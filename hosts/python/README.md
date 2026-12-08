@@ -1,49 +1,50 @@
 # teml-host
 
-Stdlib-only Python host library for driving [`teml run`](https://github.com/fogha/teML)
-over NDJSON. Import as **`teml_host`** to avoid colliding with a future `teml`
-PyPI name.
+Build an interactive terminal app in Python with a TeML or HTML view. The
+`teml_host` package starts the TeML engine, paints its output, and delivers
+widget events to your handlers. It uses the Python standard library and
+supports protocol 1.6. Terminal helpers target POSIX. Windows console support
+is experimental.
 
-## Requirements
+## Try the incident-handoff app
 
-- Python 3.11+
-- A TeML engine (any of):
-  - Built repo CLI — `dist/cli/main.js` (spawned via **Node 20+**)
-  - Node SEA artifact — `.sea/teml` / `.sea/teml.exe` from `pnpm run sea:build`
-  - Native or SEA binary on **`PATH`** or via explicit/`TEML_CLI` path
-  - `TEML_CLI` pointing at either a JS entry (`.js`/`.mjs`/`.cjs`) or a native binary
-
-POSIX terminal helpers (`termios` / `tty`) are production-ready. Windows console
-support is **experimental** and not covered by integration tests.
-
-## Install
-
-> **Not on PyPI yet.** Publishing runs on a release tag and starts with v0.3.0.
-> Until that release lands, install from a checkout:
+From a TeML checkout in a POSIX terminal, with Node 20+, pnpm 10+, and
+Python 3.11+, run:
 
 ```sh
-cd hosts/python
-python -m pip install .
+pnpm install --frozen-lockfile
+pnpm run build
+pnpm run demo:python-host
 ```
 
-Once published, the same package installs by name:
+The example opens a form with an affected service, severity, and operator
+summary. Tab moves between controls. Select Cancel to exit.
+
+## Add the host to a Python project
+
+In your application's virtual environment, install from a TeML checkout.
+Replace the example path with the location of your checkout.
 
 ```sh
-python -m pip install teml-host
+python -m pip install /path/to/teML/hosts/python
 ```
 
-This is the host library only; it drives a TeML engine that it locates at runtime
-(see [Engine discovery](#engine-discovery)). For local development against this
-repository, install it editable instead:
-
-```sh
-cd hosts/python
-python -m pip install -e ".[dev]"
-```
+Install the `teml` executable on `PATH`, or set `TEML_CLI` to the absolute path
+of the checkout's built `dist/cli/main.js`. See [engine discovery](#engine-discovery).
+To develop the host itself, run `python -m pip install -e "./hosts/python[dev]"`
+from the repository root in a virtual environment.
 
 ## Quick start
 
-Supply handlers and let the package own the loop, the terminal, and painting:
+Save this as `view.html` in the directory where you run the Python example:
+
+```html
+<label for="name">Name</label>
+<input id="name" />
+<button id="submit">Save</button>
+```
+
+Read the result when the user activates Save:
 
 ```python
 from teml_host import Context, run
@@ -53,6 +54,7 @@ def on_click(widget_id: str, values: dict[str, str], ctx: Context) -> None:
         ctx.exit()
 
 values = run("view.html", on_click=on_click)
+print(values.get("name", ""))
 ```
 
 `run` spawns the engine, holds raw mode for the session, paints every frame, and

@@ -1,12 +1,10 @@
 # Architecture
 
-This is the current architecture reference. It consolidates the decisions
-formerly recorded in ADRs 001–006 and the polyglot strategy document; their
-accepted boundaries remain in force. Wire details belong in the
-[interactive protocol](interactive-protocol.md), implementation instructions
-in the [host playbook](host-porting-playbook.md), product direction and release
-themes in [product.md](product.md), and unfinished work in the
-repository-only `docs/maintenance.md`. Product milestones are not package versions.
+This guide covers the rendering engine, the terminal lifecycle, and the
+boundary between TeML and application code. For the wire format or a host
+implementation, see the [interactive protocol](interactive-protocol.md) and
+[host porting playbook](host-porting-playbook.md). Project milestones and
+maintenance work live in the repository. [Product direction](https://github.com/fogha/teML/blob/main/docs/product.md) · [Maintenance notes](https://github.com/fogha/teML/blob/main/docs/maintenance.md)
 
 ## One engine, distinct execution modes
 
@@ -45,7 +43,9 @@ it does not acquire terminal resources. ANSI encoding belongs in
 `src/render/ansi.ts`, not in individual widgets.
 
 Reader uses damage-diffed screen frames. The Node helper uses `paintRendered()`
-for trusted, already-encoded full output; that path invalidates the diff baseline.
+for encoded terminal output. By default it paints full frames. In patch mode the
+session identifies changed rows and the host paints them at their screen
+coordinates. Startup, document replacement, and resize establish a full frame.
 Footer policy, resize debounce, wheel coalescing, and callback ordering remain
 with the host. Sharing lifecycle does not imply shared application policy.
 

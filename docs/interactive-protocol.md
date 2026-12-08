@@ -17,14 +17,11 @@ written in any language capable of spawning a subprocess and speaking
 line-delimited JSON. There is no TypeScript/Node-specific API required to
 drive a session.
 
-**Building a Node.js app instead?** Spawning a subprocess of yourself and
-JSON-encoding every keystroke just to talk to your own dependency is pure
-overhead. `teml/interactive`'s `runInteractiveApp()` drives the exact same
-`InteractiveSession` engine described below directly, in-process — see
-[In-process (Node) alternative: `runInteractiveApp`](#in-process-node-alternative-runinteractiveapp)
-near the end of this doc. Everything above and below about the _protocol_
-(Commands, SessionEvents, the session's behavior) still applies; only the
-transport differs.
+For a Node app, start with the
+[working HTML form on GitHub](https://github.com/fogha/teML#build-a-cli-interface-with-html).
+Its `runInteractiveApp()` helper drives the same session in-process. The
+[Node API reference](#in-process-node-alternative-runinteractiveapp) covers handlers,
+state updates, and rendering options for the current source tree.
 The same package subpath also exports the public `Command`/`SessionEvent`
 types, `decodeCommand`, `encodeEvent`, and `NdjsonSplitter` for Node hosts that
 intentionally use the subprocess boundary, plus `readProtocolMetadata` and
@@ -981,6 +978,12 @@ keypresses/clicks into the same `Command`s described above, and calls
 cursor movement, "select on focus", click hit-testing) is byte-for-byte the
 same engine `teml run` uses, just without the wire format in between.
 
+The default `mode: "full"` clears and paints each complete frame. In a built checkout, set
+`mode: "patches"` for animations or frequently updated canvases to paint only
+changed rows after the initial frame. Resize and document swaps still force a
+full resynchronization; row patches retain the existing terminal footer and
+clear stale rows when content shrinks.
+
 The optional `fields` object sets app-wide outer `width`, `paddingX`,
 `paddingY`, `marginY`, and `align` for button/input/textarea boxes. Markup `width`, `padding`,
 and `margin` attributes override those defaults per field; terminal constraints
@@ -1014,26 +1017,34 @@ engine come from the same package. `ctx.update(id, props)` is the in-process
 equivalent of the `update` command above, mutating one live display widget
 (`::metric` / `::progress`) by id.
 
-For the ergonomic case of "a host variable whose changes are reflected in the
-interface", `teml/interactive` also exports `bindings()` — an id-keyed binding
-object passed as the `state` option:
+### Live bindings in Node
+
+With a built checkout, pass `bindings()` as the app's `state` to update a metric
+from a handler. This API is available in the source tree after v0.2.1.
+In this example, activate **Refresh** to change the CPU reading to 99%, or
+activate **Quit** to return to the shell.
 
 ```js
 import { bindings, runInteractiveApp } from "teml/interactive";
 
 const state = bindings();
-runInteractiveApp(view, {
-  state,
-  handlers: {
-    onClick(id, _values, ctx) {
-      if (id === "refresh") state.cpu = "99%"; // → update{id:"cpu", props:{value:"99%"}}
-      if (id === "save") ctx.exit();
+await runInteractiveApp(
+  `::metric{id="cpu" label="CPU" value="0%"}
+
+::button{id="refresh" label="Refresh"}
+
+::button{id="quit" label="Quit"}`,
+  {
+    format: "teml",
+    state,
+    handlers: {
+      onClick(id, _values, app) {
+        if (id === "refresh") state.cpu = "99%";
+        if (id === "quit") app.exit();
+      },
     },
   },
-});
-setInterval(() => {
-  state.clock = new Date().toLocaleTimeString(); // in-process timers need no extra plumbing
-}, 1000);
+);
 ```
 
 Assigning a string to `state[id]` emits `update{id, props: { value }}` —
