@@ -52,3 +52,13 @@ test("processHref enforces a URL path-segment boundary", () => {
   expect(processHref("https://example.com/docs-secret/page.html", { base })).toBeNull();
   expect(processHref("https://example.com/docs2", { base })).toBeNull();
 });
+
+test("processHref enforces a filesystem path-segment boundary", () => {
+  // A sibling directory that merely shares the root's name as a prefix
+  // (/srv/docs-private next to /srv/docs) is outside the base.
+  const opts = { base: "/srv/docs/", allowFile: true };
+  expect(processHref("guide/a.teml", opts)).toBe("file:///srv/docs/guide/a.teml");
+  expect(processHref("../docs-private/keys.teml", opts)).toBeNull();
+  expect(processHref("/srv/docs-private/keys.teml", opts)).toBeNull();
+  expect(processHref("../docs", opts)).toBe("file:///srv/docs");
+});
