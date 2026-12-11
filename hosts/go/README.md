@@ -101,12 +101,28 @@ returns the final widget values once a handler calls `ctx.Exit()`, the user
 presses Ctrl+C, or the engine ends the session. Terminal state is restored even
 if the loop fails.
 
+While it runs, `Run`:
+
+- paints on the main screen with the cursor hidden: full frames clear and
+  repaint, patch frames rewrite only the rows they change, and no newline is
+  written on the bottom row; on exit the cursor is left on the line below the
+  content;
+- sends a debounced (50 ms) `resize` for the final size after a terminal resize
+  (SIGWINCH on Unix, size polling on Windows), skipping unchanged sizes;
+- restores the terminal on SIGTERM, SIGHUP, SIGINT, or SIGQUIT, stops the
+  engine, and re-raises the signal so the exit status is conventional;
+- fails with `screen.ErrUnsupportedProtocol` if the engine advertises a protocol
+  major other than 1;
+- surfaces an unrecognized event type through `OnError` (stderr without a
+  handler) and keeps reading until the command's frame.
+
 Handlers can also mutate the document: `ctx.Render` swaps the whole view, while
 `ctx.Replace`/`ctx.Append`/`ctx.Remove` target one addressable container.
 Requests are queued and sent once the handler returns, so a handler never
 interleaves commands with the event stream it is being dispatched from.
 `RunHeadless` is the same loop with an injected command source and no painting,
-for tests.
+for tests. Its `width`/`height` arguments fall back to `opts.Width`/`opts.Height`,
+then to 60×24.
 
 The `OnChange`/`OnToggle`/`OnClick`/`OnError` contract and these context actions
 match the Node, Rust, and Python hosts, so one view behaves the same way
@@ -136,6 +152,13 @@ ev, _ := session.Next()        // semantic events (change, toggle, click, …)
 frame, _ = session.NextFrame() // skips non-frame events
 ```
 
+`Send` writes the exact `MarshalNDJSON` bytes (no HTML escaping, raw UTF-8) and
+rejects a line over 8 MiB before writing. A write the engine does not drain
+within `SpawnOptions.WriteTimeout` (default: the read timeout, 30 s) fails with
+`engine.ErrWriteTimeout` and closes the session. `Close` is safe from any
+goroutine, even while `Send` is blocked: it kills the child first, which
+releases the blocked write.
+
 Live widget updates require the engine's `update` capability (protocol 1.2). Check `frame.Capabilities` or `screen.Buffer.HasCapability(string(protocol.CapUpdate))`.
 
 Targeted `Replace`, `Append`, and `Remove` commands require the protocol 1.3
@@ -146,11 +169,16 @@ Apply frames with `screen.Buffer`, then paint:
 
 ```go
 buf := screen.NewBuffer(screen.PreferredANSI)
+painter := terminal.NewPainter(os.Stdout, 24)
 _ = buf.Apply(frame)
-_ = terminal.Paint(os.Stdout, buf)
+_ = painter.Full(buf.Rows())                 // full frames
+// _ = painter.Patch(buf.Rows(), patchRowIndexes) for patch frames
+defer painter.Finish()                       // cursor below the content
 ```
 
-Raw mode and mouse passthrough use [`golang.org/x/term`](https://pkg.go.dev/golang.org/x/term). Enable SGR mouse reporting with `terminal.EnableMouseCapture`; decode clicks from stdin (see `terminal.Reader`) or integrate your own parser. Mouse sequences are **1-based** in the wire format from the terminal and must be converted to the protocol's **0-based** `pointer` rows/cols.
+`terminal.Paint` remains as a one-shot full repaint.
+
+Raw mode and mouse passthrough use [`golang.org/x/term`](https://pkg.go.dev/golang.org/x/term). Enable SGR mouse reporting with `terminal.EnableMouseCapture` (clicks only: `?1000h` + `?1006h`). `terminal.Reader` decodes stdin: UTF-8 across reads, a 25 ms escape timeout (a lone Esc is the Escape key; Esc followed by another key is Escape then that key), CSI/SS3 cursor, editing, and F1–F12 keys with xterm modifiers, and SGR mouse reports. Only a left-button press becomes `pointer`; the wheel becomes `scroll`. LF (Ctrl+J, sent by many terminals for Ctrl+Enter) maps to Enter with Ctrl, and C0 controls without an engine key are dropped. Mouse sequences are **1-based** in the wire format from the terminal and are converted to the protocol's **0-based** `pointer` rows/cols.
 
 ## Porting another language
 
@@ -160,10 +188,14 @@ See [`docs/host-porting-playbook.md`](../../docs/host-porting-playbook.md) for t
 
 | Platform | Raw mode | Mouse |
 |----------|----------|-------|
-| macOS/Linux tty | `x/term.MakeRaw` | xterm SGR (`1000/1002/1006`) |
+| macOS/Linux tty | `x/term.MakeRaw` | xterm SGR (`1000/1006`) |
 | Windows | Console raw via `x/term` | varies by terminal — test locally |
 
-Terminal helpers are POSIX-first. Always restore the terminal on panic, signal, and normal exit (`terminal.RawTerminal.Close`).
+Terminal helpers are POSIX-first. `app.Run` restores the terminal on normal
+exit, error, and terminating signals; a custom loop should do the same
+(`terminal.RawTerminal.Close`, `Painter.Finish`). On Windows, resize detection
+polls the console size every 250 ms, and a console interrupt restores the
+terminal and exits with status 128+N.
 
 ## License
 

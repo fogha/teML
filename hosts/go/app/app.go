@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/fogha/teml/hosts/go/engine"
 	"github.com/fogha/teml/hosts/go/protocol"
@@ -116,6 +118,18 @@ type CommandSource interface {
 // returns the final widget values once a handler calls Context.Exit, the user
 // presses Ctrl+C, or the engine ends the session. Terminal state is restored
 // even when the loop fails.
+//
+// Painting uses the main screen: the cursor is hidden while the session runs,
+// full frames clear and repaint, patch frames rewrite only changed rows, and
+// on exit the cursor is left on the line below the content. Terminal resizes
+// (SIGWINCH on Unix, size polling on Windows) are debounced and sent as
+// `resize` commands. SIGTERM, SIGHUP, SIGINT, and SIGQUIT restore the
+// terminal, stop the engine, and re-raise the signal with its default
+// disposition, so the process exits with the conventional status.
+//
+// The goroutine reading stdin may remain blocked in a read after Run returns;
+// a program that keeps using stdin afterwards should expect that read to
+// consume its first input.
 func Run(opts RunOptions, handlers Handlers) (Values, error) {
 	if !terminal.IsTerminal() {
 		return nil, fmt.Errorf("app.Run needs a real terminal on stdin and stdout; use RunHeadless otherwise")
@@ -143,40 +157,110 @@ func Run(opts RunOptions, handlers Handlers) (Values, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer raw.Close()
+	display := &terminalScreen{painter: terminal.NewPainter(os.Stdout, opts.Height), raw: raw}
+	defer display.restore()
+	stopSignals := restoreOnSignal(func() {
+		display.restore()
+		_ = session.Close()
+	})
+	defer stopSignals()
+
+	if _, err := io.WriteString(os.Stdout, terminal.HideCursor); err != nil {
+		return nil, err
+	}
 	if err := terminal.EnableMouseCapture(os.Stdout); err != nil {
 		return nil, err
 	}
-	if err := terminal.Paint(os.Stdout, buf); err != nil {
+	if err := display.paint(buf, protocol.SessionEvent{}); err != nil {
 		return nil, err
 	}
 
-	source := &readerSource{
-		reader:         terminal.NewReader(os.Stdin),
-		supportsScroll: supportsScroll,
-	}
-	return drive(session, buf, source, handlers, true)
+	resizes, stopResizes := watchResize()
+	defer stopResizes()
+	source := newTerminalSource(terminal.NewReader(os.Stdin), supportsScroll, resizes, opts.Width, opts.Height, display.setHeight)
+	defer source.stop()
+	return drive(session, buf, source, handlers, func(ev protocol.SessionEvent) error {
+		return display.paint(buf, ev)
+	})
 }
 
 // RunHeadless runs the same loop without raw mode or painting, driven by an
 // injected command source. Intended for tests and for hosts that own rendering.
+//
+// The engine is laid out at width×height; a non-positive argument falls back
+// to opts.Width/opts.Height, then to 60×24.
 func RunHeadless(opts RunOptions, handlers Handlers, source CommandSource, width, height int) (Values, error) {
+	session, buf, _, err := start(headlessOptions(opts, width, height))
+	if err != nil {
+		return nil, err
+	}
+	defer session.Close()
+
+	return drive(session, buf, source, handlers, nil)
+}
+
+func headlessOptions(opts RunOptions, width, height int) RunOptions {
+	if width < 1 {
+		width = opts.Width
+	}
 	if width < 1 {
 		width = 60
+	}
+	if height < 1 {
+		height = opts.Height
 	}
 	if height < 1 {
 		height = 24
 	}
 	opts.Width = width
 	opts.Height = height
+	return opts
+}
 
-	session, buf, _, err := start(opts)
-	if err != nil {
-		return nil, err
+// terminalScreen serializes painting with the restore that a signal handler
+// may run from another goroutine; nothing is painted after restore.
+type terminalScreen struct {
+	mu       sync.Mutex
+	painter  *terminal.Painter
+	raw      *terminal.RawTerminal
+	restored bool
+}
+
+// paint draws the buffer after ev was applied: a patch frame repaints only its
+// rows; a full frame (or the zero event for the first paint) repaints all.
+func (s *terminalScreen) paint(buf *screen.Buffer, ev protocol.SessionEvent) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.restored {
+		return nil
 	}
-	defer session.Close()
+	if ev.Patches == nil {
+		return s.painter.Full(buf.Rows())
+	}
+	changed := make([]int, len(ev.Patches))
+	for i, patch := range ev.Patches {
+		changed[i] = patch.Row
+	}
+	return s.painter.Patch(buf.Rows(), changed)
+}
 
-	return drive(session, buf, source, handlers, false)
+func (s *terminalScreen) setHeight(height int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.painter.SetHeight(height)
+}
+
+// restore leaves the cursor below the content, then shows it, disables mouse
+// reporting, and restores the terminal mode. Idempotent.
+func (s *terminalScreen) restore() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.restored {
+		return
+	}
+	s.restored = true
+	_ = s.painter.Finish()
+	_ = s.raw.Close()
 }
 
 func start(opts RunOptions) (*engine.Session, *screen.Buffer, bool, error) {
@@ -219,7 +303,7 @@ func drive(
 	buf *screen.Buffer,
 	source CommandSource,
 	handlers Handlers,
-	paint bool,
+	onFrame func(protocol.SessionEvent) error,
 ) (Values, error) {
 	initial := make(Values)
 	values := &initial
@@ -265,8 +349,8 @@ commands:
 				if err := buf.Apply(ev); err != nil {
 					return cloneValues(*values), err
 				}
-				if paint {
-					if err := terminal.Paint(os.Stdout, buf); err != nil {
+				if onFrame != nil {
+					if err := onFrame(ev); err != nil {
 						return cloneValues(*values), err
 					}
 				}
@@ -296,17 +380,18 @@ commands:
 			default:
 				// Forward compatibility: a newer engine may emit an event type
 				// this host does not know. Surface it through the same channel
-				// as engine errors, and complete the command rather than
-				// dropping it, or the loop waits forever for a frame that the
-				// engine considers already delivered. This mirrors the Node
-				// host's message.
+				// as engine errors (stderr without a handler), then keep
+				// reading: an unrecognized event never completes a command.
+				// Only the command's frame (or an error with frame=false) does,
+				// and stopping early would read every later frame one command
+				// late. The per-event read deadline bounds the wait. This
+				// mirrors the Node host's message.
 				message := fmt.Sprintf("unrecognized session event '%s'", ev.Type)
 				if handlers.OnError != nil {
 					dispatchError(handlers, message, values, &queued, &exit)
 				} else {
 					fmt.Fprintln(os.Stderr, message)
 				}
-				continue commands
 			}
 		}
 	}
@@ -373,26 +458,141 @@ func dispatchError(h Handlers, message string, values *Values, queued *[]protoco
 	}
 }
 
-type readerSource struct {
-	reader         *terminal.Reader
-	supportsScroll bool
+// resizeDebounce is how long the terminal size must stay unchanged before a
+// resize is sent, so a drag-resize storm becomes one command for the final size.
+const resizeDebounce = 50 * time.Millisecond
+
+type inputResult struct {
+	cmd *protocol.Command
+	err error
 }
 
-func (r *readerSource) NextCommand() (*protocol.Command, error) {
-	for {
-		cmd, err := r.reader.ReadCommand()
-		if err != nil {
-			return nil, err
-		}
-		if cmd == nil {
-			continue
-		}
-		if cmd.Type == "scroll" {
-			mapped := terminal.MapScroll(cmd.ScrollRows, r.supportsScroll)
-			return &mapped, nil
-		}
-		return cmd, nil
+// terminalSource merges decoded keyboard/mouse input with terminal resize
+// notifications. Resizes are debounced; input that arrives meanwhile is
+// stashed and delivered after the resize, and unchanged sizes are skipped.
+type terminalSource struct {
+	inputs         chan inputResult
+	resizes        <-chan struct{}
+	done           chan struct{}
+	stopOnce       sync.Once
+	queue          []protocol.Command
+	err            error
+	supportsScroll bool
+	width, height  int
+	size           func() (int, int, error)
+	onResize       func(height int)
+}
+
+func newTerminalSource(
+	reader *terminal.Reader,
+	supportsScroll bool,
+	resizes <-chan struct{},
+	width, height int,
+	onResize func(height int),
+) *terminalSource {
+	s := &terminalSource{
+		inputs:         make(chan inputResult),
+		resizes:        resizes,
+		done:           make(chan struct{}),
+		supportsScroll: supportsScroll,
+		width:          width,
+		height:         height,
+		size:           terminal.Size,
+		onResize:       onResize,
 	}
+	if reader != nil {
+		go s.pump(reader)
+	}
+	return s
+}
+
+func (s *terminalSource) pump(reader *terminal.Reader) {
+	for {
+		cmd, err := reader.ReadCommand()
+		select {
+		case s.inputs <- inputResult{cmd: cmd, err: err}:
+		case <-s.done:
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (s *terminalSource) stop() {
+	s.stopOnce.Do(func() { close(s.done) })
+}
+
+// accept maps or records one decoded input. Errors end the input stream.
+func (s *terminalSource) accept(result inputResult) {
+	if result.err != nil {
+		s.err = result.err
+		s.inputs = nil // the pump has returned; never select on it again
+		return
+	}
+	if result.cmd == nil {
+		return
+	}
+	cmd := *result.cmd
+	if cmd.Type == "scroll" {
+		cmd = terminal.MapScroll(cmd.ScrollRows, s.supportsScroll)
+	}
+	s.queue = append(s.queue, cmd)
+}
+
+// NextCommand implements CommandSource.
+func (s *terminalSource) NextCommand() (*protocol.Command, error) {
+	for {
+		if len(s.queue) > 0 {
+			cmd := s.queue[0]
+			s.queue = s.queue[1:]
+			return &cmd, nil
+		}
+		if s.err != nil {
+			return nil, s.err
+		}
+		select {
+		case result := <-s.inputs:
+			s.accept(result)
+		case <-s.resizes:
+			if cmd := s.settleResize(); cmd != nil {
+				return cmd, nil
+			}
+		}
+	}
+}
+
+// settleResize waits until no resize notification has arrived for
+// resizeDebounce, then returns a resize for the final size, or nil when the
+// size is unchanged or unreadable.
+func (s *terminalSource) settleResize() *protocol.Command {
+	quiet := time.NewTimer(resizeDebounce)
+	defer quiet.Stop()
+wait:
+	for {
+		select {
+		case <-s.resizes:
+			if !quiet.Stop() {
+				<-quiet.C
+			}
+			quiet.Reset(resizeDebounce)
+		case result := <-s.inputs:
+			s.accept(result)
+		case <-quiet.C:
+			break wait
+		}
+	}
+	width, height, err := s.size()
+	if err != nil || (width == s.width && height == s.height) {
+		return nil
+	}
+	s.width, s.height = width, height
+	if s.onResize != nil {
+		s.onResize(height)
+	}
+	cmd := protocol.Resize(width, height)
+	return &cmd
 }
 
 // ScriptedCommands feeds a fixed command sequence for tests.

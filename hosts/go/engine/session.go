@@ -1,13 +1,13 @@
 package engine
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fogha/teml/hosts/go/ndjson"
@@ -16,6 +16,12 @@ import (
 
 // ErrReadTimeout reports an engine that produced no complete event before the configured deadline.
 var ErrReadTimeout = errors.New("timed out waiting for teml event")
+
+// ErrWriteTimeout reports an engine that stopped draining its stdin, so one
+// command could not be written before the configured deadline.
+var ErrWriteTimeout = errors.New("timed out writing command to teml")
+
+var errSessionClosed = errors.New("session closed")
 
 // SpawnOptions configures a teml run child process.
 type SpawnOptions struct {
@@ -30,20 +36,32 @@ type SpawnOptions struct {
 	NoColor bool
 	// ReadTimeout defaults to 30 seconds. A negative duration disables the deadline.
 	ReadTimeout time.Duration
+	// WriteTimeout bounds one command write when the engine stops draining its
+	// stdin. Zero uses the effective ReadTimeout; a negative duration disables
+	// it. Platforms whose pipes do not support deadlines write without one.
+	WriteTimeout time.Duration
 }
 
 // Session drives teml run over piped NDJSON stdio with unbuffered pipe I/O.
+//
+// Send and Next may run on different goroutines, and Close may be called from
+// any goroutine at any time: it kills the child first, which unblocks a Send
+// stuck on a full stdin pipe, and never waits for the send lock.
 type Session struct {
-	child       *exec.Cmd
-	stdinRaw    io.WriteCloser
-	stdin       *bufio.Writer
-	stdout      *os.File
-	splitter    ndjson.Splitter
-	pending     []ndjson.Input
-	mu          sync.Mutex
-	closed      bool
-	readTimeout time.Duration
-	Engine      ResolvedEngine
+	child        *exec.Cmd
+	stdin        *os.File
+	stdout       *os.File
+	splitter     ndjson.Splitter
+	pending      []ndjson.Input
+	sendMu       sync.Mutex
+	closed       atomic.Bool
+	closeOnce    sync.Once
+	closeErr     error
+	waitOnce     sync.Once
+	waitErr      error
+	readTimeout  time.Duration
+	writeTimeout time.Duration
+	Engine       ResolvedEngine
 }
 
 // Spawn starts teml run with the resolved engine and returns after pipes are ready.
@@ -80,48 +98,60 @@ func Spawn(opts SpawnOptions) (*Session, error) {
 
 	cmd := exec.Command(engine.Program, args...)
 	cmd.Stderr = os.Stderr
-	stdinPipe, err := cmd.StdinPipe()
+	// Own the stdin pipe (rather than exec's StdinPipe wrapper) so writes can
+	// carry a deadline and Close can unblock them.
+	stdinRead, stdinWrite, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("teml stdin pipe: %w", err)
 	}
+	cmd.Stdin = stdinRead
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
-		_ = stdinPipe.Close()
+		_ = stdinRead.Close()
+		_ = stdinWrite.Close()
 		return nil, fmt.Errorf("teml stdout pipe: %w", err)
 	}
 	stdoutFile, ok := stdoutPipe.(*os.File)
 	if !ok {
-		_ = stdinPipe.Close()
+		_ = stdinRead.Close()
+		_ = stdinWrite.Close()
 		_ = stdoutPipe.Close()
 		return nil, errors.New("teml stdout pipe does not support read deadlines")
 	}
 	if err := cmd.Start(); err != nil {
-		_ = stdinPipe.Close()
+		_ = stdinRead.Close()
+		_ = stdinWrite.Close()
 		_ = stdoutPipe.Close()
 		return nil, fmt.Errorf("spawn teml engine (%s): %w", engine.Source, err)
 	}
+	// The child holds its own copy; keeping ours open would hide its EOF.
+	_ = stdinRead.Close()
 
 	readTimeout := opts.ReadTimeout
 	if readTimeout == 0 {
 		readTimeout = 30 * time.Second
 	}
+	writeTimeout := opts.WriteTimeout
+	if writeTimeout == 0 {
+		writeTimeout = readTimeout
+	}
 	return &Session{
-		child:       cmd,
-		stdinRaw:    stdinPipe,
-		stdin:       bufio.NewWriter(stdinPipe),
-		stdout:      stdoutFile,
-		readTimeout: readTimeout,
-		Engine:      engine,
+		child:        cmd,
+		stdin:        stdinWrite,
+		stdout:       stdoutFile,
+		readTimeout:  readTimeout,
+		writeTimeout: writeTimeout,
+		Engine:       engine,
 	}, nil
 }
 
-// Send writes one command as a single NDJSON line and flushes immediately.
+// Send writes one command as a single NDJSON line.
+//
+// The line is the exact bytes MarshalNDJSON produced (no HTML escaping, raw
+// UTF-8), checked against the same inclusive 8 MiB limit the engine applies.
+// A write that cannot complete within the write timeout closes the session
+// and returns an error wrapping ErrWriteTimeout.
 func (s *Session) Send(cmd protocol.Command) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return errors.New("session closed")
-	}
 	line, err := cmd.MarshalNDJSON()
 	if err != nil {
 		return err
@@ -129,14 +159,26 @@ func (s *Session) Send(cmd protocol.Command) error {
 	if len(line) > protocol.MaxNDJSONLineBytes {
 		return fmt.Errorf("command exceeds the %d-byte NDJSON limit", protocol.MaxNDJSONLineBytes)
 	}
-	if _, err := s.stdin.Write(line); err != nil {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.closed.Load() {
+		return errSessionClosed
+	}
+	if s.writeTimeout > 0 {
+		if err := s.stdin.SetWriteDeadline(time.Now().Add(s.writeTimeout)); err != nil &&
+			!errors.Is(err, os.ErrNoDeadline) {
+			return fmt.Errorf("set engine write deadline: %w", err)
+		}
+	}
+	if _, err := s.stdin.Write(append(line, '\n')); err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			_ = s.Close()
+			return fmt.Errorf("%w after %s", ErrWriteTimeout, s.writeTimeout)
+		}
+		if s.closed.Load() {
+			return fmt.Errorf("%w: %v", errSessionClosed, err)
+		}
 		return fmt.Errorf("write command: %w", err)
-	}
-	if err := s.stdin.WriteByte('\n'); err != nil {
-		return fmt.Errorf("write command newline: %w", err)
-	}
-	if err := s.stdin.Flush(); err != nil {
-		return fmt.Errorf("flush command: %w", err)
 	}
 	return nil
 }
@@ -186,43 +228,43 @@ func (s *Session) InitialFrame() (protocol.SessionEvent, error) {
 	return event, nil
 }
 
-// Close terminates the child process and closes pipes.
+// Close terminates the child process and closes pipes. It is idempotent and
+// safe to call from any goroutine, including while Send is blocked: the child
+// is killed first, which breaks the pipe a blocked write is waiting on, so
+// Close never needs the send lock.
 func (s *Session) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil
-	}
-	s.closed = true
-	_ = s.stdin.Flush()
-	_ = s.stdinRaw.Close()
-	if s.child.Process != nil {
-		_ = s.child.Process.Kill()
-	}
-	err := s.child.Wait()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return nil
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		if s.child.Process != nil {
+			_ = s.child.Process.Kill()
 		}
-		return err
-	}
-	return nil
+		_ = s.stdin.Close()
+		err := s.wait()
+		var exitErr *exec.ExitError
+		if err != nil && !errors.As(err, &exitErr) {
+			s.closeErr = err
+		}
+	})
+	return s.closeErr
 }
 
 // Wait waits for the child to exit after a clean exit command.
 func (s *Session) Wait() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.child.Process == nil {
 		return errors.New("session not started")
 	}
-	if !s.closed {
-		_ = s.stdin.Flush()
-		_ = s.stdinRaw.Close()
-		s.closed = true
+	if s.closed.CompareAndSwap(false, true) {
+		_ = s.stdin.Close()
 	}
-	return s.child.Wait()
+	return s.wait()
+}
+
+// wait reaps the child exactly once and caches the result.
+func (s *Session) wait() error {
+	s.waitOnce.Do(func() {
+		s.waitErr = s.child.Wait()
+	})
+	return s.waitErr
 }
 
 func (s *Session) readLine() (string, error) {

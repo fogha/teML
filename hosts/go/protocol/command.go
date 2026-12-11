@@ -1,6 +1,23 @@
 package protocol
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+)
+
+// marshalWire encodes v exactly as it goes on the wire: compact JSON without
+// Go's default HTML escaping (which would turn each <, >, & into a six-byte
+// \u escape and inflate the bytes counted against the 8 MiB line limit), and
+// with non-ASCII text left as raw UTF-8. No trailing newline.
+func marshalWire(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+}
 
 // CanvasOperation is one drawing operation in a canvas frame batch.
 type CanvasOperation struct {
@@ -79,7 +96,9 @@ type Command struct {
 	CanvasOps []CanvasOperation `json:"-"`
 }
 
-// MarshalNDJSON encodes one command without leaking zero-valued fields across types.
+// MarshalNDJSON encodes one command without leaking zero-valued fields across
+// types. The result is the exact NDJSON line (minus its newline) a session
+// writes, so its length is what the 8 MiB limit is checked against.
 func (c Command) MarshalNDJSON() ([]byte, error) {
 	switch c.Type {
 	case "configure":
@@ -88,27 +107,27 @@ func (c Command) MarshalNDJSON() ([]byte, error) {
 			Frames FrameFormat `json:"frames"`
 			Mode   FrameMode   `json:"mode,omitempty"`
 		}{Type: "configure", Frames: c.Frames, Mode: c.Mode}
-		return json.Marshal(out)
+		return marshalWire(out)
 	case "key":
 		out := struct {
 			Type      string        `json:"type"`
 			Key       KeyName       `json:"key"`
 			Modifiers *KeyModifiers `json:"modifiers,omitempty"`
 		}{Type: "key", Key: c.Key, Modifiers: c.Modifiers}
-		return json.Marshal(out)
+		return marshalWire(out)
 	case "char":
-		return json.Marshal(struct {
+		return marshalWire(struct {
 			Type string `json:"type"`
 			Char string `json:"char"`
 		}{Type: "char", Char: c.Char})
 	case "pointer":
-		return json.Marshal(struct {
+		return marshalWire(struct {
 			Type string `json:"type"`
 			Row  int    `json:"row"`
 			Col  int    `json:"col"`
 		}{Type: "pointer", Row: c.Row, Col: c.Col})
 	case "scroll":
-		return json.Marshal(struct {
+		return marshalWire(struct {
 			Type string `json:"type"`
 			Rows int    `json:"rows"`
 		}{Type: "scroll", Rows: c.ScrollRows})
@@ -118,16 +137,16 @@ func (c Command) MarshalNDJSON() ([]byte, error) {
 			Width  int    `json:"width"`
 			Height int    `json:"height,omitempty"`
 		}{Type: "resize", Width: c.Width, Height: c.Height}
-		return json.Marshal(out)
+		return marshalWire(out)
 	case "render":
 		out := struct {
 			Type   string    `json:"type"`
 			Markup string    `json:"markup"`
 			Format DocFormat `json:"format,omitempty"`
 		}{Type: "render", Markup: c.Markup, Format: c.Format}
-		return json.Marshal(out)
+		return marshalWire(out)
 	case "update":
-		return json.Marshal(struct {
+		return marshalWire(struct {
 			Type  string            `json:"type"`
 			ID    string            `json:"id"`
 			Props map[string]string `json:"props"`
@@ -139,24 +158,24 @@ func (c Command) MarshalNDJSON() ([]byte, error) {
 			Markup string    `json:"markup"`
 			Format DocFormat `json:"format,omitempty"`
 		}{Type: c.Type, Target: c.MutationTarget, Markup: c.Markup, Format: c.Format}
-		return json.Marshal(out)
+		return marshalWire(out)
 	case "remove":
-		return json.Marshal(struct {
+		return marshalWire(struct {
 			Type   string `json:"type"`
 			Target string `json:"target"`
 		}{Type: "remove", Target: c.MutationTarget})
 	case "canvas":
-		return json.Marshal(struct {
+		return marshalWire(struct {
 			Type string            `json:"type"`
 			ID   string            `json:"id"`
 			Ops  []CanvasOperation `json:"ops"`
 		}{Type: "canvas", ID: c.CanvasID, Ops: c.CanvasOps})
 	case "exit":
-		return json.Marshal(struct {
+		return marshalWire(struct {
 			Type string `json:"type"`
 		}{Type: "exit"})
 	default:
-		return json.Marshal(c)
+		return marshalWire(c)
 	}
 }
 

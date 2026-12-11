@@ -1,6 +1,7 @@
 package screen
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -16,6 +17,11 @@ const (
 )
 
 const maxPatchRows = 10000
+
+// ErrUnsupportedProtocol reports a frame whose protocol major differs from
+// protocol.ProtocolMajor. It is fatal: a different major may change the
+// meaning of commands and events.
+var ErrUnsupportedProtocol = errors.New("unsupported TeML protocol major version")
 
 // Viewport is validated viewport metadata from a frame.
 type Viewport struct {
@@ -56,6 +62,14 @@ func (b *Buffer) Apply(event protocol.SessionEvent) error {
 	}
 	if event.Seq < 1 {
 		return fmt.Errorf("frame needs a positive integer seq")
+	}
+	// A different protocol major may change what commands and events mean,
+	// so continuing would misinterpret the stream. Fail before touching state.
+	if event.Protocol != nil && event.Protocol.Major != protocol.ProtocolMajor {
+		return fmt.Errorf(
+			"%w: engine speaks TeML protocol %d.%d; this host supports protocol %d.x",
+			ErrUnsupportedProtocol, event.Protocol.Major, event.Protocol.Minor, protocol.ProtocolMajor,
+		)
 	}
 	seq := uint64(event.Seq)
 	if seq <= b.lastSeq {
@@ -141,6 +155,11 @@ func (b *Buffer) Apply(event protocol.SessionEvent) error {
 // Text joins reconstructed rows for painting.
 func (b *Buffer) Text() string {
 	return strings.Join(b.rows, "\n")
+}
+
+// Rows returns a copy of the reconstructed rows.
+func (b *Buffer) Rows() []string {
+	return append([]string(nil), b.rows...)
 }
 
 // LastSeq returns the last applied frame sequence number.
