@@ -304,7 +304,7 @@ test("decodeCommand rejects resource-exhausting char and render payloads", () =>
 test("decodeCommand accepts a configure command with a frame format", () => {
   for (const frames of ["ansi", "plain", "both"]) {
     const r = decodeCommand(JSON.stringify({ type: "configure", frames }));
-    expect(r).toEqual({ ok: true, command: { type: "configure", frames, mode: "full" } });
+    expect(r).toEqual({ ok: true, command: { type: "configure", frames } });
   }
 });
 
@@ -325,9 +325,11 @@ test("decodeCommand accepts a configure command with a frame mode", () => {
   }
 });
 
-test("decodeCommand defaults a configure without mode to full", () => {
+test("decodeCommand leaves mode unset when a configure omits it", () => {
+  // The session applies the `full` default; a decoder-invented `full` would
+  // make a rejected configure report a mode the host never asked for.
   const r = decodeCommand('{"type":"configure","frames":"plain"}');
-  expect(r).toEqual({ ok: true, command: { type: "configure", frames: "plain", mode: "full" } });
+  expect(r).toEqual({ ok: true, command: { type: "configure", frames: "plain" } });
 });
 
 test("decodeCommand rejects configure with an unknown frame mode", () => {
@@ -361,10 +363,18 @@ test("decodeCommand rejects malformed update commands", () => {
     '{"type":"update","id":"deploy"}',
     '{"type":"update","id":"deploy","props":[]}',
     '{"type":"update","id":"deploy","props":{"value":1}}',
-    '{"type":"update","id":"deploy","props":{}}',
   ]) {
     expect(decodeCommand(line).ok).toBe(false);
   }
+});
+
+test("decodeCommand leaves empty update props to the session (error plus frame)", () => {
+  // The spec answers empty props with an error and an unchanged frame, which
+  // only the session can produce; a decode rejection would be frame:false.
+  expect(decodeCommand('{"type":"update","id":"deploy","props":{}}')).toEqual({
+    ok: true,
+    command: { type: "update", id: "deploy", props: {} },
+  });
 });
 
 test("decodeCommand enforces the update props UTF-8 byte boundary", () => {

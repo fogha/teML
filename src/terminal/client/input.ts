@@ -100,7 +100,23 @@ const CSI_U_KEYS: Partial<Record<number, TerminalKey>> = {
   127: "backspace",
 };
 const CSI_RE = new RegExp(`^${ESC}\\[([0-9;]*)([A-Za-z~])`);
-const COMPLETE_CSI_RE = new RegExp(`^${ESC}\\[[0-9;<]*[A-Za-z~]`);
+// ECMA-48 CSI grammar: parameter bytes 0x30–0x3F (digits, `;`, `:`, and the
+// private markers `<=>?`), then intermediate bytes 0x20–0x2F, then one final
+// byte 0x40–0x7E. Recognizing the whole grammar lets replies such as a DA
+// report (`ESC[?1;2c`) be consumed instead of stalling the buffer.
+const COMPLETE_CSI_RE = new RegExp(`^${ESC}\\[[\\x30-\\x3f]*[\\x20-\\x2f]*[\\x40-\\x7e]`);
+const PARTIAL_CSI_RE = new RegExp(`^${ESC}\\[[\\x30-\\x3f]*[\\x20-\\x2f]*$`);
+const CSI_PREFIX_RE = new RegExp(`^${ESC}\\[[\\x30-\\x3f]*[\\x20-\\x2f]*`);
+const PASTE_START = `${ESC}[200~`;
+const PASTE_END = `${ESC}[201~`;
+
+/** Length of the longest suffix of `text` that could begin `marker`. */
+function partialSuffix(text: string, marker: string): number {
+  for (let length = Math.min(marker.length - 1, text.length); length > 0; length--) {
+    if (marker.startsWith(text.slice(-length))) return length;
+  }
+  return 0;
+}
 
 function xtermModifiers(parameter: number | undefined): TerminalKeyModifiers | undefined {
   if (parameter == null || parameter < 2 || parameter > 8) return undefined;
@@ -146,12 +162,52 @@ function csiKey(
   };
 }
 
+/** First code point of `text` without materializing the whole string. */
+function firstCodePoint(text: string): string {
+  return String.fromCodePoint(text.codePointAt(0)!);
+}
+
+/** Alt+key arrives as ESC followed by the key's own byte. */
+const ALT_CONTROL_KEYS: Partial<Record<string, TerminalKey>> = {
+  "\r": "enter",
+  "\n": "enter",
+  "\u007f": "backspace",
+  "\b": "backspace",
+};
+
 export function createInputDecoder(): InputDecoder {
   let pending = "";
+  let inPaste = false;
 
   const decode = (final: boolean): TerminalInputEvent[] => {
     const events: TerminalInputEvent[] = [];
     while (pending.length > 0) {
+      if (inPaste) {
+        // Bracketed paste is literal text: newlines and escapes inside it are
+        // content, never keys, so it is delivered as `char` insertions. Text is
+        // streamed as it arrives (bounded memory); only a possible partial end
+        // marker is held back, and a flush never ends the paste early.
+        const end = pending.indexOf(PASTE_END);
+        if (end >= 0) {
+          if (end > 0) events.push({ type: "char", char: pending.slice(0, end) });
+          pending = pending.slice(end + PASTE_END.length);
+          inPaste = false;
+          continue;
+        }
+        const keep = partialSuffix(pending, PASTE_END);
+        if (pending.length > keep) {
+          events.push({ type: "char", char: pending.slice(0, pending.length - keep) });
+          pending = pending.slice(pending.length - keep);
+        }
+        break;
+      }
+
+      if (pending.startsWith(PASTE_START)) {
+        pending = pending.slice(PASTE_START.length);
+        inPaste = true;
+        continue;
+      }
+
       const mouse = SGR_MOUSE_RE.exec(pending);
       if (mouse) {
         const [whole, buttonText, colText, rowText, state] = mouse;
@@ -185,44 +241,51 @@ export function createInputDecoder(): InputDecoder {
         continue;
       }
 
-      if (
-        !final &&
-        (pending === ESC ||
-          pending === `${ESC}O` ||
-          (pending.startsWith(`${ESC}[`) && !COMPLETE_CSI_RE.test(pending)))
-      ) {
+      if (!final && (pending === ESC || pending === `${ESC}O` || PARTIAL_CSI_RE.test(pending))) {
         break;
       }
 
-      const first = Array.from(pending)[0]!;
-      if (first === "\u0003") events.push({ type: "interrupt" });
-      else if (first === "\t") events.push({ type: "key", key: "tab" });
-      else if (first === "\r" || first === "\n") events.push({ type: "key", key: "enter" });
-      else if (first === "\u007f" || first === "\b") events.push({ type: "key", key: "backspace" });
-      else if (first === ESC) {
+      const first = firstCodePoint(pending);
+      if (first === ESC) {
         if (pending.startsWith(`${ESC}[`)) {
           const unknown = COMPLETE_CSI_RE.exec(pending);
           if (unknown) {
+            // A complete sequence without a key meaning (terminal replies,
+            // focus reports, private modes) is dropped, never typed.
             pending = pending.slice(unknown[0].length);
             continue;
           }
+          // Truncated or malformed: report the Escape, drop only the
+          // sequence-shaped prefix, and keep decoding whatever follows it.
           events.push({ type: "key", key: "escape" });
-          pending = "";
+          pending = pending.slice(CSI_PREFIX_RE.exec(pending)![0].length);
           continue;
         }
-        if (pending.startsWith(`${ESC}O`)) {
-          if (pending.length >= 3) {
-            pending = pending.slice(3);
-            continue;
-          }
-          events.push({ type: "key", key: "escape" });
-          pending = "";
+        if (pending.startsWith(`${ESC}O`) && pending.length >= 3) {
+          pending = pending.slice(3);
+          continue;
+        }
+        const next = pending.length > 1 ? firstCodePoint(pending.slice(1)) : undefined;
+        const altKey = next === undefined ? undefined : ALT_CONTROL_KEYS[next];
+        if (altKey) {
+          events.push({ type: "key", key: altKey, modifiers: { alt: true } });
+          pending = pending.slice(1 + next!.length);
+          continue;
+        }
+        if (next !== undefined && next >= " " && next !== "\u007f") {
+          // Alt+character (ESC prefix). The protocol's `alt` modifier only
+          // applies to named keys, so the character is delivered on its own
+          // rather than as a stray Escape (which clears focus) plus text.
+          events.push({ type: "char", char: next });
+          pending = pending.slice(1 + next.length);
           continue;
         }
         events.push({ type: "key", key: "escape" });
-      } else {
-        events.push({ type: "char", char: first });
-      }
+      } else if (first === "\u0003") events.push({ type: "interrupt" });
+      else if (first === "\t") events.push({ type: "key", key: "tab" });
+      else if (first === "\r" || first === "\n") events.push({ type: "key", key: "enter" });
+      else if (first === "\u007f" || first === "\b") events.push({ type: "key", key: "backspace" });
+      else events.push({ type: "char", char: first });
       pending = pending.slice(first.length);
     }
     return events;
@@ -238,6 +301,7 @@ export function createInputDecoder(): InputDecoder {
     },
     reset() {
       pending = "";
+      inPaste = false;
     },
   };
 }

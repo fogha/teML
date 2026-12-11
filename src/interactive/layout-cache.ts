@@ -1,6 +1,6 @@
 import { buildFootnoteIndex, type Block, type TDoc } from "../core/index.js";
 import { collectWidgetHits, type WidgetHit } from "../layout/hits.js";
-import { layoutBlock, layoutDocument } from "../layout/layout.js";
+import { layoutBlock, layoutFootnoteSuffix } from "../layout/layout.js";
 import type { LayoutOpts } from "../layout/opts.js";
 import { physicalLines } from "../render/screen.js";
 import type { Line } from "../render/styledLine.js";
@@ -11,18 +11,33 @@ import {
   isUpdatableLeaf,
 } from "../teml/directives.js";
 
+/** One independently re-laid-out segment of the document. Usually a whole
+ * top-level block; a top-level `:::form` is split into its header and one
+ * segment per child, because form layout is exactly "header line, then each
+ * child laid out alone at indent 2 with blank lines between" — so typing into
+ * a form that wraps the whole page relays one field, not the whole form. */
 type BlockRecord = {
   block: Block;
+  /** Indent and width reduction the parent layout applies to this segment. */
+  indent: number;
+  widthInset: number;
   rawStart: number;
   rawLength: number;
   physicalStart: number;
   physicalLength: number;
 };
 
+/** Containers whose layout decomposes into independently cached children. */
+function isSegmentedContainer(block: Block): block is Extract<Block, { type: "container" }> {
+  return block.type === "container" && block.name === "form";
+}
+
 function collectWidgetIds(block: Block, out: string[]): void {
   switch (block.type) {
     case "leaf": {
-      if (!isFocusableLeaf(block.name) && !isUpdatableLeaf(block.name)) return;
+      // Canvas leaves are registered so a drawing batch relays only its block.
+      if (!isFocusableLeaf(block.name) && !isUpdatableLeaf(block.name) && block.name !== "canvas")
+        return;
       const id = block.attrs.id?.trim();
       if (id) out.push(id);
       return;
@@ -40,8 +55,9 @@ function collectWidgetIds(block: Block, out: string[]): void {
       if (isFocusableContainer(block.name) || isMutationContainer(block.name)) {
         const id = block.attrs.id?.trim();
         if (id) out.push(id);
-        if (isFocusableContainer(block.name)) return;
       }
+      // Descendants of focusable containers (e.g. a canvas or field inside a
+      // scroll region) belong to the same segment, so register them too.
       for (const child of block.children) collectWidgetIds(child, out);
       return;
     }
@@ -58,15 +74,17 @@ function collectWidgetIds(block: Block, out: string[]): void {
 }
 
 /**
- * Caches the laid-out document while allowing the top-level subtree that
- * contains an edited/focused widget to be replaced independently. Static
+ * Caches the laid-out document while allowing the segment (see BlockRecord)
+ * that contains an edited/focused widget or canvas to be replaced. Static
  * blocks are never laid out again, so a viewport frame for a long document
  * costs roughly the visible row count rather than the document row count.
  */
 export class InteractiveLayoutCache {
   private doc: TDoc;
   private records: BlockRecord[] = [];
-  private blockByWidget = new Map<string, number>();
+  /** Segment indexes holding each id. Canvas ids live in their own namespace
+   * and may coincide with a widget id, so one id can map to several segments. */
+  private blockByWidget = new Map<string, number[]>();
   private footnotes: ReturnType<typeof buildFootnoteIndex>;
   private raw: Line[] = [];
   private physical: Line[] = [];
@@ -111,15 +129,15 @@ export class InteractiveLayoutCache {
     }
     const indexes = new Set<number>();
     for (const id of effectiveDirty) {
-      const index = this.blockByWidget.get(id);
-      if (index == null) {
+      const owners = this.blockByWidget.get(id);
+      if (owners == null) {
         // A focusable inside a footnote appendix or another non-standard
         // layout location cannot be replaced as a visible top-level block.
         this.rebuild(opts);
         this.rememberInteractiveOpts(opts);
         return;
       }
-      indexes.add(index);
+      for (const index of owners) indexes.add(index);
     }
 
     for (const index of [...indexes].sort((a, b) => a - b)) {
@@ -140,23 +158,22 @@ export class InteractiveLayoutCache {
     this.raw = [];
     this.physical = [];
 
-    const blockOpts: LayoutOpts = { ...opts, footnotes: this.footnotes, hits: undefined };
-    const visible = this.doc.blocks.filter((block) => block.type !== "footnoteDefinition");
-    for (let index = 0; index < visible.length; index++) {
-      if (index > 0) {
-        this.raw.push([]);
-        this.physical.push([]);
-      }
-
-      const block = visible[index]!;
+    const separator = (): void => {
+      this.raw.push([]);
+      this.physical.push([]);
+    };
+    const addSegment = (block: Block, indent: number, widthInset: number): void => {
+      const index = this.records.length;
       const rawStart = this.raw.length;
       const physicalStart = this.physical.length;
-      const rawLines = layoutBlock(block, blockOpts, 0);
+      const rawLines = this.layoutSegment(block, indent, widthInset, opts);
       const physical = physicalLines(rawLines);
       this.raw.push(...rawLines);
       this.physical.push(...physical);
       this.records.push({
         block,
+        indent,
+        widthInset,
         rawStart,
         rawLength: rawLines.length,
         physicalStart,
@@ -166,20 +183,41 @@ export class InteractiveLayoutCache {
       const ids: string[] = [];
       collectWidgetIds(block, ids);
       for (const id of ids) {
-        if (!this.blockByWidget.has(id)) this.blockByWidget.set(id, index);
+        const owners = this.blockByWidget.get(id);
+        if (!owners) this.blockByWidget.set(id, [index]);
+        else if (owners.at(-1) !== index) owners.push(index);
       }
+    };
+
+    const visible = this.doc.blocks.filter((block) => block.type !== "footnoteDefinition");
+    for (let index = 0; index < visible.length; index++) {
+      if (index > 0) separator();
+      const block = visible[index]!;
+      if (!isSegmentedContainer(block)) {
+        addSegment(block, 0, 0);
+        continue;
+      }
+      // Mirrors layoutForm at indent 0: the header alone (a childless copy
+      // renders exactly that line), then each child at indent 2 in a width
+      // reduced by 2, separated by blank lines.
+      addSegment({ ...block, children: [] }, 0, 0);
+      block.children.forEach((child, childIndex) => {
+        if (childIndex > 0) separator();
+        addSegment(child, 2, 2);
+      });
     }
 
     // Footnote definitions are rendered as an appendix by layoutDocument.
-    // Keep that static suffix byte-identical without making it part of the
-    // incremental widget replacement model.
+    // Build that static suffix with the same function layoutDocument uses, so
+    // it stays byte-identical without a second whole-document layout and
+    // without becoming part of the incremental widget replacement model.
     if (this.footnotes.order.size > 0) {
-      const complete = layoutDocument(this.doc, { ...opts, hits: undefined });
-      if (complete.length > this.raw.length) {
-        const suffix = complete.slice(this.raw.length);
-        this.raw.push(...suffix);
-        this.physical.push(...physicalLines(suffix));
-      }
+      const suffix = layoutFootnoteSuffix(
+        { ...opts, footnotes: this.footnotes, hits: undefined },
+        this.raw.length > 0,
+      );
+      this.raw.push(...suffix);
+      this.physical.push(...physicalLines(suffix));
     }
 
     this.widgetHits = collectWidgetHits(this.raw, {
@@ -187,10 +225,24 @@ export class InteractiveLayoutCache {
     });
   }
 
+  private layoutSegment(
+    block: Block,
+    indent: number,
+    widthInset: number,
+    opts: LayoutOpts,
+  ): ReturnType<typeof layoutBlock> {
+    const blockOpts: LayoutOpts = {
+      ...opts,
+      width: widthInset > 0 ? Math.max(1, opts.width - widthInset) : opts.width,
+      footnotes: this.footnotes,
+      hits: undefined,
+    };
+    return layoutBlock(block, blockOpts, indent);
+  }
+
   private relayoutBlock(index: number, opts: LayoutOpts): void {
     const record = this.records[index]!;
-    const blockOpts: LayoutOpts = { ...opts, footnotes: this.footnotes, hits: undefined };
-    const nextRaw = layoutBlock(record.block, blockOpts, 0);
+    const nextRaw = this.layoutSegment(record.block, record.indent, record.widthInset, opts);
     const nextPhysical = physicalLines(nextRaw);
     const rawDelta = nextRaw.length - record.rawLength;
     const physicalDelta = nextPhysical.length - record.physicalLength;

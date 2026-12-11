@@ -110,7 +110,11 @@ export async function runInteractive(
       if (!written) return 1;
       if (session.isDone()) return 0;
     }
-    return outputFailed ? 1 : 0;
+    if (outputFailed) return 1;
+    // Closing stdin ends the session "the same way" as an explicit `exit`
+    // command (docs/interactive-protocol.md), including the `exit` event.
+    if (!(await writeEvents(session.handle({ type: "exit" })))) return 1;
+    return 0;
   } catch (error) {
     // Failing silently here left a host with a closed stream and no reason,
     // and an operator with an exit code and nothing on stderr.

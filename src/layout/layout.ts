@@ -550,6 +550,18 @@ function layoutLeaf(b: Extract<Block, { type: "leaf" }>, opts: LayoutOpts, inden
   }
 }
 
+/**
+ * The footnote appendix exactly as layoutDocument appends it (including the
+ * separating blank line when content precedes it). Exported so incremental
+ * layout (interactive/layout-cache.ts) can rebuild the static suffix without
+ * laying out the whole document a second time. Requires `opts.footnotes`.
+ */
+export function layoutFootnoteSuffix(opts: LayoutOpts, afterContent: boolean): Line[] {
+  const appendix = layoutFootnoteAppendix(decorationSafe(opts));
+  if (appendix.length === 0) return [];
+  return afterContent ? [[], ...appendix] : appendix;
+}
+
 function layoutFootnoteAppendix(opts: LayoutOpts): Line[] {
   const index = opts.footnotes;
   if (!index || index.order.size === 0) return [];
@@ -636,11 +648,7 @@ export function layoutDocument(docNode: TDoc, opts: LayoutOpts): Line[] {
     out.push(...lines);
     visualRow += visualHeight(lines);
   });
-  const appendix = layoutFootnoteAppendix(layoutOpts);
-  if (appendix.length) {
-    if (out.length) out.push([]);
-    out.push(...appendix);
-  }
+  out.push(...layoutFootnoteSuffix(layoutOpts, out.length > 0));
   if (layoutOpts.hits) {
     layoutOpts.hits.splice(
       0,

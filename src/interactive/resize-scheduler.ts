@@ -19,16 +19,28 @@ export class LatestResizeScheduler {
 
   constructor(private readonly send: (dimensions: ResizeDimensions) => void) {}
 
-  request(dimensions: ResizeDimensions): void {
-    if (this.stopped) return;
-    if (sameDimensions(this.lastSent, dimensions)) {
-      this.pending = undefined;
-      if (this.timer) clearTimeout(this.timer);
-      this.timer = undefined;
-      return;
-    }
+  /**
+   * Record the latest terminal size. Returns whether a send is now pending,
+   * i.e. whether the caller should still expect a resize frame.
+   *
+   * A request matching the last sent size with nothing pending is a no-op
+   * (`false`), so the caller must not wait for a frame that never comes. A
+   * request that *returns* to the last sent size while a different size was
+   * pending still sends: the terminal passed through other dimensions (and
+   * may have reflowed or cleared the screen), so it needs a repaint even though
+   * the layout width ends where it started.
+   */
+  request(dimensions: ResizeDimensions): boolean {
+    if (this.stopped) return false;
+    if (sameDimensions(this.lastSent, dimensions) && this.pending === undefined) return false;
     this.pending = { ...dimensions };
     this.schedule();
+    return true;
+  }
+
+  /** True while a requested size has not been handed to `send` yet. */
+  get hasPending(): boolean {
+    return this.pending !== undefined;
   }
 
   complete(): void {

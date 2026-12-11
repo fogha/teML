@@ -245,17 +245,21 @@ export async function runInteractiveApp(
             }, 16);
           }
           break;
+        // The input reaches the session first; the observer runs after the
+        // key's events and frame are fully dispatched, so commands it issues
+        // (render, update, …) act on the resulting state instead of the same
+        // keystroke then activating whatever the handler just rendered.
         case "char":
-          observe(handlers.onChar?.(event.char, ctx));
           send({ type: "char", char: event.char });
+          if (!settled) observe(handlers.onChar?.(event.char, ctx));
           break;
         case "key":
-          observe(handlers.onKey?.(event.key, event.modifiers, ctx));
           send({
             type: "key",
             key: event.key,
             ...(event.modifiers ? { modifiers: event.modifiers } : {}),
           });
+          if (!settled) observe(handlers.onKey?.(event.key, event.modifiers, ctx));
           break;
         case "resize":
           onResize();
@@ -277,8 +281,10 @@ export async function runInteractiveApp(
 
     const onResize = (): void => {
       if (!liveResizeEnabled || settled) return;
-      resizePending = true;
-      resizeScheduler.request(dimensions());
+      // Pointer rows are only meaningful against the layout the user sees, so
+      // clicks pause while a resize frame is owed, and resume at once when the
+      // scheduler owes none (an unchanged size) instead of staying dropped.
+      resizePending = resizeScheduler.request(dimensions());
     };
 
     const cleanup = (): void => {
@@ -342,7 +348,7 @@ export async function runInteractiveApp(
       if (settled) return;
       switch (event.type) {
         case "frame": {
-          resizePending = false;
+          if (!resizeScheduler.hasPending) resizePending = false;
           let text: string;
           let rowCount: number;
           if ("patches" in event) {
@@ -361,15 +367,9 @@ export async function runInteractiveApp(
             }
           } else {
             const frame = event.ansi ?? event.plain ?? "";
-            if (options.mode !== "patches") {
-              driver?.paintRendered(
-                TERMINAL_CONTROL.clearScreen +
-                  frame +
-                  (options.footer ? `\n${options.footer}\n` : ""),
-              );
-              break;
-            }
-            // A newline on the bottom row scrolls the screen and invalidates patch coordinates.
+            // Position every row rather than separating rows with newlines: a
+            // newline on the bottom row scrolls the screen, losing the top row
+            // and shifting pointer rows away from the session's hit map.
             const rows = frame.replace(/\n$/, "").split("\n");
             rowCount = rows.length;
             text =

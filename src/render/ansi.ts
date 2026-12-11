@@ -213,6 +213,10 @@ export const TERMINAL_CONTROL = {
   altScreenLeave: `${ESC}[?1049l`,
   hideCursor: `${ESC}[?25l`,
   showCursor: `${ESC}[?25h`,
+  /** Bracketed paste (DEC 2004): the terminal wraps pasted text in
+   *  ESC[200~ … ESC[201~ so the input decoder can treat it as literal text. */
+  pasteOn: `${ESC}[?2004h`,
+  pasteOff: `${ESC}[?2004l`,
   eraseBelow: `${ESC}[J`,
   eraseLine: `${ESC}[2K`,
   /** The raw ESC byte itself, for hosts that need to *recognize* incoming

@@ -36,6 +36,7 @@ describe("terminal lifecycle", () => {
   test("a setRawMode failure rolls back the modes already enabled", () => {
     const input = new PassThrough() as PassThrough & Partial<NodeJS.ReadStream>;
     const output = new PassThrough() as PassThrough & Partial<NodeJS.WriteStream>;
+    output.isTTY = true;
     const writes: string[] = [];
     output.on("data", (chunk) => writes.push(chunk.toString()));
     input.setRawMode = vi.fn(() => {
@@ -71,5 +72,69 @@ describe("terminal lifecycle", () => {
     expect(onSignal).toHaveBeenCalledWith("SIGHUP");
     expect(lifecycle.active).toBe(false);
     expect(input.setRawMode).toHaveBeenLastCalledWith(false);
+  });
+
+  test("bracketed paste is enabled and restored on a TTY output only", () => {
+    for (const isTTY of [false, true]) {
+      const input = new PassThrough() as PassThrough & Partial<NodeJS.ReadStream>;
+      const output = new PassThrough() as PassThrough & Partial<NodeJS.WriteStream>;
+      output.isTTY = isTTY;
+      input.setRawMode = vi.fn();
+      const writes: string[] = [];
+      output.on("data", (chunk) => writes.push(chunk.toString()));
+      enterTerminal({ input, output, signals: false }).cleanup();
+      const rendered = writes.join("");
+      expect(rendered.includes("\x1b[?2004h")).toBe(isTTY);
+      expect(rendered.includes("\x1b[?2004l")).toBe(isTTY);
+    }
+  });
+
+  test("mouse tracking is only enabled on a TTY output", () => {
+    for (const isTTY of [false, true]) {
+      const input = new PassThrough() as PassThrough & Partial<NodeJS.ReadStream>;
+      const output = new PassThrough() as PassThrough & Partial<NodeJS.WriteStream>;
+      output.isTTY = isTTY;
+      input.setRawMode = vi.fn();
+      const writes: string[] = [];
+      output.on("data", (chunk) => writes.push(chunk.toString()));
+      enterTerminal({ input, output, signals: false }).cleanup();
+      const rendered = writes.join("");
+      expect(rendered.includes("\x1b[?1000h")).toBe(isTTY);
+      expect(rendered.includes("\x1b[?1000l")).toBe(isTTY);
+    }
+  });
+
+  test("a fatal error restores the terminal, and cleanup removes the backstop", () => {
+    const input = new PassThrough() as PassThrough & Partial<NodeJS.ReadStream>;
+    const output = new PassThrough() as PassThrough & Partial<NodeJS.WriteStream>;
+    input.setRawMode = vi.fn();
+    const writes: string[] = [];
+    output.on("data", (chunk) => writes.push(chunk.toString()));
+    const monitorsBefore = new Set(process.listeners("uncaughtExceptionMonitor"));
+    const exitBefore = new Set(process.listeners("exit"));
+    const lifecycle = enterTerminal({ input, output, signals: false });
+    const monitor = process
+      .listeners("uncaughtExceptionMonitor")
+      .find((listener) => !monitorsBefore.has(listener));
+    expect(monitor).toBeDefined();
+    expect(process.listeners("exit").some((listener) => !exitBefore.has(listener))).toBe(true);
+
+    monitor?.(new Error("boom"), "uncaughtException");
+    expect(lifecycle.active).toBe(false);
+    expect(input.setRawMode).toHaveBeenLastCalledWith(false);
+    expect(writes.join("")).toContain("\x1b[?1049l");
+    expect(
+      process.listeners("uncaughtExceptionMonitor").filter((l) => !monitorsBefore.has(l)),
+    ).toEqual([]);
+    expect(process.listeners("exit").filter((l) => !exitBefore.has(l))).toEqual([]);
+  });
+
+  test("the crash backstop can be disabled", () => {
+    const input = new PassThrough() as PassThrough & Partial<NodeJS.ReadStream>;
+    const output = new PassThrough() as PassThrough & Partial<NodeJS.WriteStream>;
+    const before = process.listenerCount("uncaughtExceptionMonitor");
+    const lifecycle = enterTerminal({ input, output, signals: false, crashBackstop: false });
+    expect(process.listenerCount("uncaughtExceptionMonitor")).toBe(before);
+    lifecycle.cleanup();
   });
 });
