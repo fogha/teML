@@ -149,6 +149,16 @@ such an error leaves its frame to be misread as the next command's response.
 Older engines omit the field, which hosts treat as `false`. The session stays
 usable, and any command the error handler queues runs after completion.
 
+Only two events complete a decoded command: its `frame`, or an `error` with
+`frame:false` (which alone completes a malformed or unknown command line).
+`exit` ends the session. Every other event — including an event type the host
+does not recognize — is semantic and precedes the command's frame. A host that
+meets an unrecognized event type surfaces it (through its error channel, or
+stderr) and keeps reading until the frame, bounded by its ordinary per-event
+read deadline. Treating an unknown event as a completion would leave the real
+frame unread, and the host would then read every later frame one command late:
+the failure a host that predates `submit` would hit on a protocol 1.4 engine.
+
 ## Commands (host → teml)
 
 One JSON object per line on stdin.
@@ -784,9 +794,13 @@ canvas-declared Braille renderer, with ASCII `#` cells when Unicode is
 unavailable. JavaScript, Python, Go, and Rust hosts expose the same command.
 
 Major changes may break command/event meaning and are fatal when a host
-requires another major. Minor changes are additive; hosts inspect the finite
+requires another major. The Rust, Go, and Python hosts support major 1 and
+fail with a clear error as soon as a frame advertises any other major; an
+engine without metadata is treated as major 1. Minor changes are additive; hosts inspect the finite
 capability list and use documented fallbacks for missing entries. Hosts must
-ignore unknown JSON fields and unknown capability strings. The package's
+ignore unknown JSON fields and unknown capability strings, and must surface an
+unknown event type without treating it as the command's completion (a minor
+may add events, as 1.4 added `submit`). The package's
 major/minor version does not imply a protocol number—release notes record
 their mapping.
 
@@ -911,9 +925,11 @@ one of the two events means a host implementing both handlers cannot double-fire
 
 When a field is invalid, no `submit` is emitted. The engine reveals that form's
 failing fields and answers with `error`, naming the failing **field ids** and
-never any value — so a masked field cannot leak through the error channel. As
-with every other `error`, that event completes the command; the host must not
-also wait for a frame.
+never any value — so a masked field cannot leak through the error channel. Like
+every semantic rejection, that `error` carries `frame:true` and is followed by
+a frame showing the revealed field errors; the host must consume that frame
+before sending the next command (see the completion rule under
+[Starting a session](#starting-a-session)).
 
 ### Adopting forms in a host
 
@@ -924,8 +940,10 @@ stating plainly:
   does nothing. Hosts should check the `formSubmit` capability before rendering
   a form, and every shipped library surfaces an unrecognized event (through its
   error channel, or stderr when no handler is installed) rather than dropping
-  it silently — the subprocess hosts also complete the command it answered,
-  since no frame follows.
+  it silently. The subprocess hosts then keep reading until the command's
+  frame, which always follows a `submit`; an unrecognized event never
+  completes a command. The in-process Node host receives each command's
+  complete event array from `session.handle()`, so it cannot fall out of step.
 - Capability metadata appears only on a pre-negotiated frame 1 or on the
   `configure` acknowledgement, so a host that never negotiates cannot discover
   `formSubmit` ahead of time; it learns from the `submit` event itself.
@@ -1103,6 +1121,12 @@ values = run("view.html", on_click=on_click)
 
 Each driver spawns the engine, negotiates frames, holds raw mode, paints every
 frame, restores the terminal even on failure, and returns the final widget values.
+They share one painting policy: the main screen (no alternate buffer, like
+`runInteractiveApp`), a hidden cursor while running, a clear-and-redraw only for
+full frames, positioned rewrites of just the changed rows for patch frames, and
+no newline on the bottom row. On exit — including SIGTERM/SIGHUP, after which
+the signal is re-raised — they restore mouse reporting and the termios state,
+show the cursor, and leave it on the line below the content.
 The four handlers (`change`, `toggle`, `click`, `error`) and the six context
 actions (`exit`, `render`, `replace`, `append`, `remove`, `values`) are the same in
 all four hosts, deliberately: the contract is what lets one document be the

@@ -10,11 +10,18 @@
 // that follows `run` — every host passes a document path and none of them
 // require it to exist, so tests select behavior without env races:
 //   unknown-event — every non-exit command is answered with an event whose
-//                   `type` no current host knows ("future-thing") and NO frame,
-//                   which is exactly the shape that used to hang the Rust loop.
+//                   `type` no current host knows ("future-thing") followed by
+//                   the command's frame. An unrecognized event never completes
+//                   a command: hosts must surface it and keep reading through
+//                   the frame, or they read every later frame one command late
+//                   (the shape a host predating `submit` would see).
+//   future-major  — the startup frame advertises protocol major 2, which every
+//                   current host must reject as fatal.
 //   submit        — the first non-exit command is answered with a `submit`
 //                   event followed by a frame, so dispatch is observable.
 // Any other document answers every non-exit command with a plain frame.
+// Frame text names the command type and a running command count
+// ("handled char #2") so a host test can detect an off-by-one frame.
 //
 // Frame payloads are deliberately trivial: hosts validate shape (monotonic
 // seq, viewport bounds), not content.
@@ -50,6 +57,7 @@ if (scenario === "oversized-event") {
 } else {
 
 let seq = 0;
+let handled = 0;
 let submitted = false;
 
 function write(event) {
@@ -66,7 +74,7 @@ function frame(text) {
     ansi: null,
     viewport: { offset: 0, height: 1, total: 1 },
     scrollRegions: [],
-    protocol: { major: 1, minor: 4 },
+    protocol: { major: scenario === "future-major" ? 2 : 1, minor: 4 },
     capabilities: [],
   });
 }
@@ -93,15 +101,17 @@ commands.on("line", (line) => {
       frame("configured");
       break;
     default: {
+      handled += 1;
       if (scenario === "unknown-event") {
-        // No frame follows: the engine considers the command answered.
+        // An unknown event is not a completion: the command's frame follows.
         write({ type: "future-thing", detail: "canned" });
+        frame(`handled ${command.type} #${handled}`);
       } else if (scenario === "submit" && !submitted) {
         submitted = true;
         write({ type: "submit", form: "deploy", values: { env: "prod", accept: "" } });
         frame("submitted");
       } else {
-        frame(`handled ${command.type}`);
+        frame(`handled ${command.type} #${handled}`);
       }
     }
   }
