@@ -140,6 +140,22 @@ impl ProtocolVersion {
         major: PROTOCOL_MAJOR,
         minor: PROTOCOL_MINOR,
     };
+
+    /// Whether this host can speak the engine's protocol. Minor versions are
+    /// additive; a different major may change command/event meaning and is
+    /// fatal (see `docs/interactive-protocol.md`, "Versioning").
+    pub fn is_supported(self) -> bool {
+        self.major == PROTOCOL_MAJOR
+    }
+
+    /// Clear diagnostic for an unsupported engine protocol major.
+    pub fn unsupported_message(self) -> String {
+        format!(
+            "unsupported TeML protocol {}.{}: this host speaks major {PROTOCOL_MAJOR}; \
+             use an engine and host library with the same protocol major",
+            self.major, self.minor
+        )
+    }
 }
 
 /// Visible document slice metadata on a frame.

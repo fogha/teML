@@ -745,6 +745,36 @@ fn silent_engine_times_out_and_closes_child() {
 }
 
 #[test]
+fn engine_that_stops_reading_stdin_times_out_the_write_and_closes() {
+    // The silent engine never reads stdin, so a large command fills the pipe.
+    let mut session = fake_session("silent").with_read_timeout(Some(Duration::from_millis(300)));
+    let command = teml_host::Command::Render {
+        markup: "x".repeat(1024 * 1024),
+        format: None,
+    };
+    let started = std::time::Instant::now();
+    let error = loop {
+        match session.send(&command) {
+            Ok(()) => assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "a full pipe must not accept writes forever"
+            ),
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        matches!(error, SessionError::WriteTimeout(_)),
+        "unexpected error: {error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    // The child was killed; close and later sends return promptly.
+    assert!(session.send(&command).is_err());
+    let closing = std::time::Instant::now();
+    let _ = session.close();
+    assert!(closing.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
 fn inherited_stdout_does_not_block_timeout_or_drop() {
     for timeout in [true, false] {
         let mut session = fake_session("inherited-stdout");

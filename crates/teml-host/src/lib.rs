@@ -36,7 +36,7 @@ pub use engine::{
     default_package_scripts, invocation_for_path, is_js_entry, resolve_engine, EngineError,
     EngineResolveOptions, EngineSource, ExplicitEngine, ResolvedEngine,
 };
-pub use paint::{onlcr, paint};
+pub use paint::{onlcr, paint, Painter};
 pub use protocol::{
     resize_command, CanvasOperation, Command, DocFormat, Event, Frame, FrameFormat, FrameMode,
     FramePatch, KeyModifiers, KeyName, ProtocolVersion, ScrollRegionMeta, ViewportMeta,
@@ -54,4 +54,6 @@ pub use session::{Session, SessionError, SessionOptions};
 pub use app::{run, run_headless, App, Context, Values};
 
 #[cfg(feature = "terminal")]
-pub use terminal::{paint_terminal, CrosstermEvents, TermGuard, TerminalEvents, TerminalInput};
+pub use terminal::{
+    paint_terminal, paint_terminal_frame, CrosstermEvents, TermGuard, TerminalEvents, TerminalInput,
+};

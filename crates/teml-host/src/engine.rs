@@ -81,6 +81,12 @@ pub enum EngineError {
         /// Paths and env vars that were tried.
         searched: Vec<String>,
     },
+    /// `$TEML_CLI` is set but does not point to an existing file. An explicit
+    /// configuration error is never silently replaced by another engine.
+    InvalidTemlCli {
+        /// The configured value.
+        path: String,
+    },
     /// `--version` probing failed for a candidate executable.
     VersionProbe {
         /// Program that was executed.
@@ -100,6 +106,9 @@ impl fmt::Display for EngineError {
                     searched.join(", ")
                 )
             }
+            Self::InvalidTemlCli { path } => {
+                write!(f, "TEML_CLI does not point to a file: {path}")
+            }
             Self::VersionProbe { program, message } => {
                 write!(f, "failed to probe version for `{program}`: {message}")
             }
@@ -111,7 +120,23 @@ impl std::error::Error for EngineError {}
 
 /// Resolve a TeML engine using the shared discovery order:
 /// explicit option → `$TEML_CLI` → package script paths → `teml` on `PATH`.
+///
+/// A blank `$TEML_CLI` is ignored; a non-blank value that is not an existing
+/// file is an error ([`EngineError::InvalidTemlCli`]), matching the Go and
+/// Python hosts.
 pub fn resolve_engine(options: &EngineResolveOptions) -> Result<ResolvedEngine, EngineError> {
+    resolve_engine_with(
+        options,
+        std::env::var("TEML_CLI").ok(),
+        std::env::var_os("PATH"),
+    )
+}
+
+fn resolve_engine_with(
+    options: &EngineResolveOptions,
+    teml_cli: Option<String>,
+    path_var: Option<std::ffi::OsString>,
+) -> Result<ResolvedEngine, EngineError> {
     let mut searched = Vec::new();
 
     if let Some(explicit) = &options.explicit {
@@ -120,12 +145,12 @@ pub fn resolve_engine(options: &EngineResolveOptions) -> Result<ResolvedEngine, 
         return finish(program, args, EngineSource::Explicit, resolved_path);
     }
 
-    if let Ok(cli) = std::env::var("TEML_CLI") {
-        searched.push(format!("$TEML_CLI={cli}"));
-        if Path::new(&cli).exists() {
-            let (program, args) = invocation_for_path(&cli);
-            return finish(program, args, EngineSource::TemlCliEnv, cli);
+    if let Some(cli) = teml_cli.filter(|cli| !cli.trim().is_empty()) {
+        if !Path::new(&cli).is_file() {
+            return Err(EngineError::InvalidTemlCli { path: cli });
         }
+        let (program, args) = invocation_for_path(&cli);
+        return finish(program, args, EngineSource::TemlCliEnv, cli);
     }
 
     for script in &options.package_scripts {
@@ -138,7 +163,7 @@ pub fn resolve_engine(options: &EngineResolveOptions) -> Result<ResolvedEngine, 
     }
 
     searched.push("teml on PATH".into());
-    if path_available("teml") {
+    if path_available("teml", path_var.as_deref()) {
         return finish("teml".into(), Vec::new(), EngineSource::Path, "teml".into());
     }
 
@@ -198,14 +223,13 @@ fn format_path(program: &str, args: &[String]) -> String {
     }
 }
 
-fn path_available(program: &str) -> bool {
-    let path_var = match std::env::var_os("PATH") {
-        Some(value) => value,
-        None => return false,
+fn path_available(program: &str, path_var: Option<&OsStr>) -> bool {
+    let Some(path_var) = path_var else {
+        return false;
     };
-    for dir in std::env::split_paths(&path_var) {
+    for dir in std::env::split_paths(path_var) {
         let candidate = dir.join(program);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return true;
         }
         #[cfg(windows)]
@@ -219,6 +243,21 @@ fn path_available(program: &str) -> bool {
         }
     }
     false
+}
+
+/// A regular file the current user could execute. On Unix a PATH entry without
+/// any execute bit is skipped, as a shell would; Windows has no such bit.
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 fn probe_version(program: &str, args: &[String]) -> Result<String, EngineError> {
@@ -312,6 +351,61 @@ mod tests {
             normalize_engine_invocation("node", &["/repo/dist/cli/main.js".into()]);
         assert_eq!(program, "node");
         assert_eq!(args, vec!["/repo/dist/cli/main.js".to_string()]);
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("teml-host-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[test]
+    fn a_missing_teml_cli_is_an_error_not_a_fallthrough() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let options = EngineResolveOptions {
+            package_scripts: default_package_scripts(&manifest),
+            ..Default::default()
+        };
+        let error = resolve_engine_with(&options, Some("/definitely/missing/teml.js".into()), None)
+            .expect_err("missing TEML_CLI must not fall through to the repo engine");
+        assert!(matches!(error, EngineError::InvalidTemlCli { .. }));
+        assert_eq!(
+            error.to_string(),
+            "TEML_CLI does not point to a file: /definitely/missing/teml.js"
+        );
+
+        // A blank value is treated as unset.
+        let engine = resolve_engine_with(&options, Some("  ".into()), None)
+            .expect("blank TEML_CLI is ignored");
+        assert_eq!(engine.source, EngineSource::PackagePath);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_lookup_requires_an_executable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("path-lookup");
+        let candidate = dir.join("teml");
+        std::fs::write(&candidate, "#!/bin/sh\n").expect("write candidate");
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        let path_var = std::ffi::OsString::from(dir.as_os_str());
+        assert!(!path_available("teml", Some(&path_var)));
+
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        assert!(path_available("teml", Some(&path_var)));
+
+        // A directory named like the program is never an engine.
+        let dir_only = scratch_dir("path-lookup-dir");
+        std::fs::create_dir_all(dir_only.join("teml")).expect("dir");
+        assert!(!path_available(
+            "teml",
+            Some(&std::ffi::OsString::from(dir_only.as_os_str()))
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir_only);
     }
 
     #[test]

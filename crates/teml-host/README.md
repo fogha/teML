@@ -74,6 +74,35 @@ returns the final widget values once a handler calls `ctx.exit()`, the user
 presses Ctrl+C, or the engine ends the session. Terminal state is restored even
 if the loop fails.
 
+### Terminal policy
+
+`run` paints on the main screen (no alternate screen, like the Node host) and
+hides the cursor while the session runs. Full frames clear the screen and place
+each row with cursor addressing; patch frames rewrite only the rows they
+changed and erase rows a shrinking frame no longer covers. No newline is ever
+written, so painting the bottom row cannot scroll, and rows beyond the
+terminal height are not painted. On exit the cursor is shown again and left on
+the line below the content, so the shell prompt does not overwrite the last row.
+
+`TermGuard` restores raw mode, mouse capture, and the cursor on every exit path
+it can observe: drop (normal return, errors, unwinding panics); a panic hook
+that runs before unwinding *or aborting* — with `panic = "abort"` destructors,
+including `TermGuard::drop`, never run, so the hook is what restores the
+terminal; and on Unix, SIGTERM, SIGHUP, SIGINT, and SIGQUIT, which restore with
+async-signal-safe calls and then re-raise the signal with its previous
+disposition, so the process still exits with the conventional status (143 for
+SIGTERM). SIGKILL cannot be intercepted.
+
+### Event completion
+
+Every command except `exit` completes with exactly one `frame`, or with an
+`error` whose `frame` field is `false`. An event type this crate does not know
+(`Event::Unknown`, from a newer engine) is reported through `on_error` as
+`unrecognized session event '<type>'` and the loop keeps reading until the
+command's frame; it never completes a command. A frame advertising a protocol
+major other than `PROTOCOL_MAJOR` fails the session with
+`SessionError::UnsupportedProtocol`.
+
 Handlers can also mutate the document: `ctx.render()` swaps the whole view,
 `ctx.replace()`/`ctx.append()`/`ctx.remove()` target one addressable container.
 Requests are queued and sent once the handler returns, so a handler never
@@ -97,7 +126,7 @@ control can own the loop instead:
 ```rust
 use teml_host::{
     Command, Event, PreferredFrame, ScreenBuffer, Session, SessionOptions, CAPABILITY_SCROLL,
-    paint_terminal, terminal::{CrosstermEvents, TermGuard, TerminalInput},
+    paint_terminal_frame, Painter, terminal::{CrosstermEvents, TermGuard, TerminalInput},
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -108,10 +137,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut screen = ScreenBuffer::new(PreferredFrame::Ansi);
     screen.apply(&session.initial_frame()?)?;
 
-    let _guard = TermGuard::new()?;
-    paint_terminal(&screen)?;
-
     let size = crossterm::terminal::size()?;
+    let _guard = TermGuard::new()?;
+    let mut painter = Painter::new(Some(usize::from(size.1)));
+    paint_terminal_frame(&mut painter, &screen, None)?;
+
     let supports_scroll = screen.has_capability(CAPABILITY_SCROLL);
     let mut input = TerminalInput::new(size, CrosstermEvents, supports_scroll);
 
@@ -122,7 +152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match session.next_event()? {
                 Event::Frame(frame) => {
                     screen.apply(&frame)?;
-                    paint_terminal(&screen)?;
+                    paint_terminal_frame(&mut painter, &screen, Some(&frame))?;
                     break;
                 }
                 Event::Click { id, values } if id == "submit" => {
@@ -204,6 +234,11 @@ let (program, args) = invocation_for_path("dist/cli/main.js"); // ("node", ["dis
 let (program, args) = invocation_for_path("/usr/local/bin/teml"); // ("/usr/local/bin/teml", [])
 ```
 
+A non-blank `$TEML_CLI` that does not name an existing file is an error
+(`EngineError::InvalidTemlCli`), never a silent fall-through to another engine.
+The `PATH` lookup only accepts regular files, and on Unix only files with an
+execute bit.
+
 [`ResolvedEngine::diagnostics`] records the resolved executable and probed
 `--version` output. Contract tests require a built engine and **fail** when none
 is available; they never silently skip.
@@ -235,7 +270,23 @@ metadata on full/resync frames includes:
 - `capabilities: ["patches", "scroll", "update", "documentMutations", …]`
 
 Typed models preserve unknown frame fields (`Frame::extra`) and map unknown event
-`type` values to `Event::Unknown` so hosts stay forward compatible.
+`type` values to `Event::Unknown` so hosts stay forward compatible. A different
+protocol **major** is fatal: `Session::next_event` returns
+`SessionError::UnsupportedProtocol` and `ScreenBuffer::apply` an
+`io::ErrorKind::Unsupported` error.
+
+## Transport limits and deadlines
+
+Command lines are checked against the 8 MiB NDJSON limit after encoding, as the
+exact UTF-8 bytes written (serde_json escapes neither HTML nor non-ASCII), with
+the same inclusive boundary as inbound lines; an oversized command fails with
+`SessionError::CommandTooLarge` before anything is written. An oversized
+inbound line is a session error.
+
+The read deadline set by `Session::with_read_timeout` (30 seconds by default)
+also bounds each `send`: writes happen on a dedicated thread, so an engine that
+stops reading stdin yields `SessionError::WriteTimeout` and the child is killed
+instead of blocking the host forever. `close` is likewise bounded.
 
 Contract tests cover negotiation, row patches, resize/viewport resync,
 column-accurate pointer hit testing, richer keys/modifiers, scroll regions,
@@ -250,8 +301,8 @@ live `update` progress ticks, and typed document mutations.
 | [`session`] | `Session::spawn`, `send`, `next_event`, `next_frame`, `close` |
 | [`screen`] | Patch-applying `ScreenBuffer` + viewport/scroll metadata |
 | [`engine`] | Executable resolution (Node script vs native SEA) + diagnostics |
-| [`paint`] | ONLCR-safe output (`\n` → `\r\n` in raw mode) |
-| [`terminal`] *(feature)* | `TermGuard`, `TerminalInput`, crossterm mapping |
+| [`paint`] | `Painter`: full repaints and row-level patch painting without newlines |
+| [`terminal`] *(feature)* | `TermGuard` (raw mode, signals, panic hook), `TerminalInput`, crossterm mapping |
 
 ## Features
 

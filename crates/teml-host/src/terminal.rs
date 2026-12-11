@@ -1,43 +1,294 @@
 //! Optional crossterm terminal lifecycle and input translation helpers.
 
-use crate::protocol::{resize_command, Command, KeyModifiers, KeyName};
+use crate::paint::{Painter, HIDE_CURSOR, SHOW_CURSOR};
+use crate::protocol::{resize_command, Command, Frame, KeyModifiers, KeyName};
+use crate::screen::ScreenBuffer;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind,
-    KeyModifiers as CrosstermModifiers, MouseButton, MouseEventKind,
+    self, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers as CrosstermModifiers,
+    MouseButton, MouseEventKind,
 };
-use crossterm::terminal::{self, Clear, ClearType};
-use crossterm::{cursor::MoveTo, ExecutableCommand};
+use crossterm::terminal;
+use crossterm::ExecutableCommand;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Once;
 use std::time::Duration;
 
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(50);
 const WHEEL_DEBOUNCE: Duration = Duration::from_millis(16);
 
-/// Enables raw mode and mouse capture; restores the terminal on drop.
-pub struct TermGuard;
+/// Everything crossterm's `EnableMouseCapture` turns on, turned off again.
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+
+/// Whether a [`TermGuard`] currently owns the terminal. Restoration swaps it
+/// to `false`, so whichever path runs first (drop, panic hook, or signal
+/// handler) restores exactly once.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Rows painted from the top of the screen, so restoration can leave the
+/// cursor below the content. Read from the signal handler, hence an atomic.
+static PAINTED_ROWS: AtomicUsize = AtomicUsize::new(0);
+static PANIC_HOOK: Once = Once::new();
+
+/// Owns the terminal for an interactive session and restores it on every exit
+/// path.
+///
+/// While alive: raw mode, mouse capture, and a hidden cursor, on the main
+/// screen (no alternate screen, matching the Node host). Restoration disables
+/// mouse capture, moves the cursor to the line below the painted content,
+/// shows the cursor, and leaves raw mode. It runs:
+///
+/// - on drop (normal return, `?` errors, and unwinding panics);
+/// - from a panic hook installed on first use, which runs *before* unwinding
+///   or aborting. With `panic = "abort"` no destructor runs, so `Drop` alone
+///   would leave the shell in raw mode; the hook still restores it;
+/// - on Unix, from a handler for SIGTERM, SIGHUP, SIGINT, and SIGQUIT, which
+///   restores with async-signal-safe calls, reinstates the previous
+///   disposition, and re-raises the signal so the process ends with the
+///   conventional status (for example 143 for SIGTERM).
+///
+/// SIGKILL cannot be handled; nothing can restore a terminal after it.
+pub struct TermGuard {
+    _private: (),
+}
 
 impl TermGuard {
     /// Put stdin/stdout into the interactive host mode expected by TeML apps.
     pub fn new() -> io::Result<Self> {
-        terminal::enable_raw_mode()?;
-        io::stdout().execute(EnableMouseCapture)?;
-        Ok(Self)
+        install_panic_hook();
+        #[cfg(unix)]
+        signals::install();
+        PAINTED_ROWS.store(0, Ordering::Release);
+        ACTIVE.store(true, Ordering::Release);
+        let entered = terminal::enable_raw_mode().and_then(|()| {
+            let mut out = io::stdout();
+            out.execute(EnableMouseCapture)?;
+            out.write_all(HIDE_CURSOR.as_bytes())?;
+            out.flush()
+        });
+        match entered {
+            Ok(()) => Ok(Self { _private: () }),
+            Err(error) => {
+                restore_terminal();
+                Err(error)
+            }
+        }
     }
 }
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
-        let _ = io::stdout().execute(DisableMouseCapture);
-        let _ = terminal::disable_raw_mode();
+        restore_terminal();
     }
 }
 
-/// Repaint from a reconstructed screen buffer using crossterm clear + cursor home.
-pub fn paint_terminal(screen: &crate::screen::ScreenBuffer) -> io::Result<()> {
-    let mut out = io::stdout();
-    out.execute(Clear(ClearType::All))?.execute(MoveTo(0, 0))?;
-    write!(out, "{}", crate::paint::onlcr(&screen.text()))?;
-    out.flush()
+fn install_panic_hook() {
+    PANIC_HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Restore first so the panic message lands on a sane terminal.
+            restore_terminal();
+            previous(info);
+        }));
+    });
+}
+
+/// Restore the terminal if a [`TermGuard`] owns it. Idempotent.
+fn restore_terminal() {
+    if ACTIVE.swap(false, Ordering::AcqRel) {
+        write_restore_sequence();
+        let _ = terminal::disable_raw_mode();
+    }
+    #[cfg(unix)]
+    signals::uninstall();
+}
+
+/// Restoration bytes, assembled without allocation so the signal handler can
+/// use them too: cursor below the content, cursor visible, mouse off.
+fn restore_sequence(painted_rows: usize, buffer: &mut [u8; 128]) -> usize {
+    let mut len = 0;
+    let mut push = |bytes: &[u8], len: &mut usize| {
+        buffer[*len..*len + bytes.len()].copy_from_slice(bytes);
+        *len += bytes.len();
+    };
+    if painted_rows > 0 {
+        let mut digits = [0u8; 20];
+        let mut start = digits.len();
+        let mut value = painted_rows;
+        while value > 0 {
+            start -= 1;
+            digits[start] = b'0' + (value % 10) as u8;
+            value /= 10;
+        }
+        push(b"\x1b[", &mut len);
+        push(&digits[start..], &mut len);
+        push(b";1H\r\n", &mut len);
+    }
+    push(SHOW_CURSOR.as_bytes(), &mut len);
+    push(MOUSE_OFF.as_bytes(), &mut len);
+    len
+}
+
+fn write_restore_sequence() {
+    let mut buffer = [0u8; 128];
+    let len = restore_sequence(PAINTED_ROWS.load(Ordering::Acquire), &mut buffer);
+    #[cfg(unix)]
+    signals::write_all(&buffer[..len]);
+    #[cfg(not(unix))]
+    {
+        let mut out = io::stdout();
+        let _ = out.write_all(&buffer[..len]);
+        let _ = out.flush();
+    }
+}
+
+#[cfg(unix)]
+mod signals {
+    //! Async-signal-safe restoration. Only `write`, `tcsetattr`, `sigaction`,
+    //! and `raise` run inside the handler, all on state captured beforehand.
+    use super::{restore_sequence, ACTIVE, PAINTED_ROWS};
+    use std::cell::UnsafeCell;
+    use std::mem::MaybeUninit;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SIGNALS: [libc::c_int; 4] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT];
+
+    struct Saved {
+        termios: UnsafeCell<MaybeUninit<libc::termios>>,
+        previous: UnsafeCell<[MaybeUninit<libc::sigaction>; 4]>,
+    }
+
+    // SAFETY: written only by `install` while `INSTALLED` is false (no handler
+    // of ours is registered yet), and read by the handler and `uninstall`
+    // only after `INSTALLED` was published with release ordering.
+    unsafe impl Sync for Saved {}
+
+    static SAVED: Saved = Saved {
+        termios: UnsafeCell::new(MaybeUninit::uninit()),
+        previous: UnsafeCell::new([MaybeUninit::uninit(); 4]),
+    };
+    static HAS_TERMIOS: AtomicBool = AtomicBool::new(false);
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    /// Capture the cooked terminal attributes (before raw mode) and install
+    /// the restoring handler, remembering each previous disposition.
+    pub(super) fn install() {
+        if INSTALLED.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: plain libc calls on owned, properly sized out-parameters;
+        // no handler of ours is registered while SAVED is being written.
+        unsafe {
+            let termios = (*SAVED.termios.get()).as_mut_ptr();
+            HAS_TERMIOS.store(
+                libc::tcgetattr(libc::STDIN_FILENO, termios) == 0,
+                Ordering::Release,
+            );
+            let previous = &mut *SAVED.previous.get();
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            for (index, signal) in SIGNALS.iter().enumerate() {
+                libc::sigaction(*signal, &action, previous[index].as_mut_ptr());
+            }
+        }
+        INSTALLED.store(true, Ordering::Release);
+    }
+
+    /// Reinstate the dispositions that were in place before [`install`].
+    pub(super) fn uninstall() {
+        if !INSTALLED.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        // SAFETY: `previous` was fully written by `install` before INSTALLED.
+        unsafe {
+            let previous = &*SAVED.previous.get();
+            for (index, signal) in SIGNALS.iter().enumerate() {
+                libc::sigaction(*signal, previous[index].as_ptr(), std::ptr::null_mut());
+            }
+        }
+    }
+
+    /// Best-effort `write(2)` of every byte to stdout.
+    pub(super) fn write_all(mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            // SAFETY: the pointer/length pair comes from a live slice.
+            let written =
+                unsafe { libc::write(libc::STDOUT_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+            if written <= 0 {
+                return;
+            }
+            bytes = &bytes[written as usize..];
+        }
+    }
+
+    extern "C" fn handler(signal: libc::c_int) {
+        if ACTIVE.swap(false, Ordering::AcqRel) {
+            let mut buffer = [0u8; 128];
+            let len = restore_sequence(PAINTED_ROWS.load(Ordering::Acquire), &mut buffer);
+            write_all(&buffer[..len]);
+            if HAS_TERMIOS.load(Ordering::Acquire) {
+                // SAFETY: tcsetattr is async-signal-safe; termios was captured
+                // by `install` before HAS_TERMIOS was set.
+                unsafe {
+                    libc::tcsetattr(
+                        libc::STDIN_FILENO,
+                        libc::TCSANOW,
+                        (*SAVED.termios.get()).as_ptr(),
+                    );
+                }
+            }
+        }
+        let Some(index) = SIGNALS.iter().position(|candidate| *candidate == signal) else {
+            return;
+        };
+        // SAFETY: sigaction and raise are async-signal-safe. Reinstating the
+        // previous disposition and re-raising delivers the signal as if we
+        // had never intercepted it (default: terminate with 128+N).
+        unsafe {
+            if INSTALLED.load(Ordering::Acquire) {
+                let previous = &*SAVED.previous.get();
+                libc::sigaction(signal, previous[index].as_ptr(), std::ptr::null_mut());
+            } else {
+                let mut default: libc::sigaction = std::mem::zeroed();
+                default.sa_sigaction = libc::SIG_DFL;
+                libc::sigaction(signal, &default, std::ptr::null_mut());
+            }
+            libc::raise(signal);
+        }
+    }
+}
+
+/// Full repaint of a reconstructed screen buffer to stdout.
+///
+/// Clears the screen and positions each row with cursor addressing; no
+/// newline is written, so the bottom row never scrolls. Applications that
+/// paint every frame should prefer [`paint_terminal_frame`] with a
+/// [`Painter`], which repaints only changed rows for patch frames.
+pub fn paint_terminal(screen: &ScreenBuffer) -> io::Result<()> {
+    let mut painter = Painter::new(terminal::size().ok().map(|(_, rows)| usize::from(rows)));
+    let mut out = io::stdout().lock();
+    painter.paint_full(screen, &mut out)?;
+    PAINTED_ROWS.store(painter.painted_rows(), Ordering::Release);
+    Ok(())
+}
+
+/// Paint `screen` to stdout after `frame` was applied, incrementally for patch
+/// frames. `None` forces a full repaint (for example the initial frame).
+/// Records the painted row count so [`TermGuard`] restoration leaves the
+/// cursor below the content.
+pub fn paint_terminal_frame(
+    painter: &mut Painter,
+    screen: &ScreenBuffer,
+    frame: Option<&Frame>,
+) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    match frame {
+        Some(frame) => painter.paint_frame(screen, frame, &mut out)?,
+        None => painter.paint_full(screen, &mut out)?,
+    }
+    PAINTED_ROWS.store(painter.painted_rows(), Ordering::Release);
+    Ok(())
 }
 
 /// Abstraction over a blocking terminal event source (crossterm by default).
@@ -291,6 +542,129 @@ mod tests {
 
         fn size(&mut self) -> io::Result<(u16, u16)> {
             Ok(self.size)
+        }
+    }
+
+    #[test]
+    fn restore_sequence_leaves_the_cursor_below_content_and_shows_it() {
+        let mut buffer = [0u8; 128];
+        let len = restore_sequence(0, &mut buffer);
+        assert_eq!(
+            std::str::from_utf8(&buffer[..len]).expect("utf8"),
+            format!("{SHOW_CURSOR}{MOUSE_OFF}")
+        );
+        let len = restore_sequence(1234, &mut buffer);
+        assert_eq!(
+            std::str::from_utf8(&buffer[..len]).expect("utf8"),
+            format!("\x1b[1234;1H\r\n{SHOW_CURSOR}{MOUSE_OFF}")
+        );
+        let len = restore_sequence(usize::MAX, &mut buffer);
+        assert!(len <= buffer.len());
+    }
+
+    /// Child half of `sigterm_restores_the_terminal_and_reraises`: pretend a
+    /// guard owns the terminal with 7 painted rows, then receive SIGTERM.
+    #[cfg(unix)]
+    #[test]
+    fn signal_child_helper() {
+        if std::env::var_os("TEML_HOST_SIGNAL_CHILD").is_none() {
+            return;
+        }
+        signals::install();
+        PAINTED_ROWS.store(7, Ordering::Release);
+        ACTIVE.store(true, Ordering::Release);
+        // SAFETY: raising a signal at ourselves; the handler re-raises it.
+        unsafe {
+            libc::raise(libc::SIGTERM);
+        }
+        std::thread::sleep(Duration::from_secs(5));
+        panic!("SIGTERM was swallowed instead of terminating the process");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigterm_restores_the_terminal_and_reraises() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "terminal::tests::signal_child_helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("TEML_HOST_SIGNAL_CHILD", "1")
+            .output()
+            .expect("spawn child test");
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGTERM),
+            "child must die by the re-raised SIGTERM: {output:?}"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(&format!("\x1b[7;1H\r\n{SHOW_CURSOR}{MOUSE_OFF}")),
+            "restoration bytes missing: {stdout:?}"
+        );
+    }
+
+    /// Child half of `panic_hook_restores_before_the_previous_hook`.
+    #[test]
+    fn panic_child_helper() {
+        if std::env::var_os("TEML_HOST_PANIC_CHILD").is_none() {
+            return;
+        }
+        install_panic_hook();
+        PAINTED_ROWS.store(3, Ordering::Release);
+        ACTIVE.store(true, Ordering::Release);
+        panic!("boom");
+    }
+
+    #[test]
+    fn panic_hook_restores_before_the_previous_hook() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "terminal::tests::panic_child_helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("TEML_HOST_PANIC_CHILD", "1")
+            .output()
+            .expect("spawn child test");
+        assert!(!output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(&format!("\x1b[3;1H\r\n{SHOW_CURSOR}{MOUSE_OFF}")),
+            "restoration bytes missing: {stdout:?}"
+        );
+        // The previous hook still reports the panic.
+        assert!(String::from_utf8_lossy(&output.stderr).contains("boom"));
+        assert!(!ACTIVE.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn only_a_left_press_becomes_a_pointer() {
+        use crossterm::event::MouseEvent;
+        let mouse = |kind| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 4,
+                row: 2,
+                modifiers: CrosstermModifiers::NONE,
+            })
+        };
+        assert_eq!(
+            map_terminal_event(mouse(MouseEventKind::Down(MouseButton::Left))),
+            Some(Command::Pointer { row: 2, col: 4 })
+        );
+        for kind in [
+            MouseEventKind::Down(MouseButton::Right),
+            MouseEventKind::Down(MouseButton::Middle),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Moved,
+        ] {
+            assert_eq!(map_terminal_event(mouse(kind)), None, "{kind:?}");
         }
     }
 

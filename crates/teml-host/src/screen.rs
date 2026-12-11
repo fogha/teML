@@ -143,6 +143,17 @@ impl ScreenBuffer {
             split_rows(rendered)
         };
 
+        // A different protocol major may change what every field means, so it
+        // is fatal rather than something to reconstruct around.
+        if let Some(protocol) = frame.protocol {
+            if !protocol.is_supported() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    protocol.unsupported_message(),
+                ));
+            }
+        }
+
         // Metadata is validated against the staged rows; nothing is committed
         // until every check has passed.
         let viewport = parse_viewport(frame, staged_rows.len())?;
@@ -160,6 +171,11 @@ impl ScreenBuffer {
         }
         self.last_seq = seq;
         Ok(())
+    }
+
+    /// Reconstructed rows of the last applied frame.
+    pub fn rows(&self) -> &[String] {
+        &self.rows
     }
 
     /// Joined row text suitable for terminal painting (without ONLCR expansion).
@@ -330,6 +346,36 @@ mod tests {
             })))
             .expect("truncate");
         assert_eq!(screen.text(), "one");
+    }
+
+    #[test]
+    fn rejects_a_different_protocol_major_before_committing() {
+        let mut screen = ScreenBuffer::new(PreferredFrame::Plain);
+        let error = screen
+            .apply(&frame_from_json(json!({
+                "type": "frame",
+                "seq": 1,
+                "focusedId": null,
+                "plain": "future\n",
+                "ansi": null,
+                "protocol": {"major": 2, "minor": 0}
+            })))
+            .expect_err("major 2 is fatal");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("unsupported TeML protocol 2.0"));
+        assert_eq!(screen.last_seq(), 0);
+
+        // A newer minor of the same major is additive and accepted.
+        screen
+            .apply(&frame_from_json(json!({
+                "type": "frame",
+                "seq": 1,
+                "focusedId": null,
+                "plain": "ok\n",
+                "ansi": null,
+                "protocol": {"major": 1, "minor": 99}
+            })))
+            .expect("newer minor");
     }
 
     #[test]

@@ -14,12 +14,17 @@ include = ["src/**/*", "README.md", "LICENSE"]
 
 [features]
 default = ["terminal"]
-terminal = ["dep:crossterm"]
+terminal = ["dep:crossterm", "dep:libc"]
 
 [dependencies]
 crossterm = { version = "0.28", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Async-signal-safe terminal restoration (termios, sigaction, raise) for the
+# `terminal` feature. Already in the dependency graph through crossterm.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 serde_json = "1"

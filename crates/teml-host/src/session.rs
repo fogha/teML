@@ -4,9 +4,9 @@ use crate::engine::{
     default_package_scripts, resolve_engine, EngineError, EngineResolveOptions, ResolvedEngine,
 };
 use crate::pipe::CancellablePipe;
-use crate::protocol::{Command, Event, Frame, FrameFormat, FrameMode};
+use crate::protocol::{Command, Event, Frame, FrameFormat, FrameMode, ProtocolVersion};
 use std::fmt;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self as stdio, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command as ProcessCommand, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
@@ -79,6 +79,31 @@ fn spawn_reader(
     (receiver, handle)
 }
 
+/// Owns the child's stdin on a dedicated thread so a write into a full pipe
+/// (an engine that stopped reading) can be bounded by a deadline: the caller
+/// waits for the write's result with a timeout instead of blocking in `write`.
+struct Writer {
+    jobs: SyncSender<Vec<u8>>,
+    results: Receiver<stdio::Result<()>>,
+}
+
+fn spawn_writer(mut stdin: ChildStdin) -> Writer {
+    let (jobs, job_receiver) = sync_channel::<Vec<u8>>(1);
+    let (result_sender, results) = sync_channel(1);
+    // Detached: it ends when `jobs` is dropped (closing stdin, which is the
+    // graceful EOF request) or when a write fails because the child died.
+    thread::spawn(move || {
+        for line in job_receiver {
+            let result = stdin.write_all(&line).and_then(|()| stdin.flush());
+            let failed = result.is_err();
+            if result_sender.send(result).is_err() || failed {
+                break;
+            }
+        }
+    });
+    Writer { jobs, results }
+}
+
 /// Startup options for [`Session::spawn`].
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
@@ -132,7 +157,7 @@ impl SessionOptions {
 /// Active `teml run` subprocess speaking NDJSON over piped stdio.
 pub struct Session {
     child: Child,
-    stdin: Option<ChildStdin>,
+    writer: Option<Writer>,
     events: Option<Receiver<ReaderResult>>,
     reader: Option<JoinHandle<()>>,
     read_timeout: Option<Duration>,
@@ -184,7 +209,7 @@ impl Session {
         let (events, reader) = spawn_reader(stdout, Arc::clone(&reader_cancelled));
         Ok(Self {
             child,
-            stdin: Some(stdin),
+            writer: Some(spawn_writer(stdin)),
             events: Some(events),
             reader: Some(reader),
             read_timeout: Some(Duration::from_secs(30)),
@@ -210,18 +235,42 @@ impl Session {
     }
 
     /// Write one command as a single NDJSON line.
+    ///
+    /// The line is checked against [`MAX_NDJSON_LINE_BYTES`] exactly as it will
+    /// be written (UTF-8, without the newline; `serde_json` escapes neither HTML
+    /// nor non-ASCII), so the host and engine agree on the inclusive limit.
+    /// The write is bounded by the session deadline (see
+    /// [`Session::with_read_timeout`]): an engine that stops reading stdin
+    /// yields [`SessionError::WriteTimeout`] and the child is killed.
     pub fn send(&mut self, command: &Command) -> Result<(), SessionError> {
-        let line = serde_json::to_string(command)
-            .map_err(|error| SessionError::Protocol(error.to_string()))?;
-        let stdin = self
-            .stdin
-            .as_mut()
+        let line = encode_command_line(command)?;
+        let timeout = self.read_timeout;
+        let writer = self
+            .writer
+            .as_ref()
             .ok_or_else(|| SessionError::Protocol("session is closed".into()))?;
-        writeln!(stdin, "{line}").map_err(SessionError::Io)?;
-        stdin.flush().map_err(SessionError::Io)
+        if writer.jobs.send(line).is_err() {
+            return Err(stdin_closed());
+        }
+        let outcome = match timeout {
+            Some(timeout) => writer.results.recv_timeout(timeout),
+            None => writer
+                .results
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match outcome {
+            Ok(result) => result.map_err(SessionError::Io),
+            Err(RecvTimeoutError::Timeout) => {
+                self.terminate();
+                Err(SessionError::WriteTimeout(timeout.expect("deadline")))
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(stdin_closed()),
+        }
     }
 
-    /// Set the per-event read deadline. `None` disables it; the default is 30 seconds.
+    /// Set the per-event read deadline, which also bounds each command write and
+    /// [`Session::close`]. `None` disables it; the default is 30 seconds.
     pub fn with_read_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.read_timeout = timeout;
         self
@@ -238,7 +287,8 @@ impl Session {
     fn terminate(&mut self) {
         self.reader_cancelled.store(true, Ordering::Release);
         self.events.take();
-        self.stdin.take();
+        // Killing the child unblocks a writer stuck in a full pipe (EPIPE).
+        self.writer.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.join_reader();
@@ -271,9 +321,19 @@ impl Session {
                 Ok(Ok(Some(line))) => {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        return Event::from_line(trimmed).map_err(|error| {
+                        let event = Event::from_line(trimmed).map_err(|error| {
                             SessionError::Protocol(format!("invalid event JSON: {error}"))
-                        });
+                        })?;
+                        if let Event::Frame(Frame {
+                            protocol: Some(protocol),
+                            ..
+                        }) = &event
+                        {
+                            if !protocol.is_supported() {
+                                return Err(SessionError::UnsupportedProtocol(*protocol));
+                            }
+                        }
+                        return Ok(event);
                     }
                 }
                 Ok(Ok(None)) => {
@@ -320,7 +380,7 @@ impl Session {
     pub fn close(mut self) -> Result<std::process::ExitStatus, SessionError> {
         // Closing stdin requests graceful EOF without an unbounded write to a
         // potentially full pipe. Keep draining stdout until the child exits.
-        self.stdin.take();
+        self.writer.take();
         let deadline = self.read_timeout.map(|timeout| Instant::now() + timeout);
         loop {
             if let Some(status) = self.child.try_wait().map_err(SessionError::Io)? {
@@ -367,6 +427,16 @@ pub enum SessionError {
     Protocol(String),
     /// The engine did not produce a complete event before the configured deadline.
     ReadTimeout(Duration),
+    /// The engine did not accept a command line before the configured deadline
+    /// (it stopped reading stdin). The child has been killed.
+    WriteTimeout(Duration),
+    /// An outbound command line exceeds [`MAX_NDJSON_LINE_BYTES`]; nothing was written.
+    CommandTooLarge {
+        /// Encoded line length in bytes, excluding the newline.
+        bytes: usize,
+    },
+    /// The engine speaks a protocol major this host does not support.
+    UnsupportedProtocol(ProtocolVersion),
 }
 
 impl fmt::Display for SessionError {
@@ -380,6 +450,16 @@ impl fmt::Display for SessionError {
                 "timed out waiting for teml event after {}s",
                 duration.as_secs_f64()
             ),
+            Self::WriteTimeout(duration) => write!(
+                f,
+                "timed out writing a command to teml after {}s (engine stopped reading stdin)",
+                duration.as_secs_f64()
+            ),
+            Self::CommandTooLarge { bytes } => write!(
+                f,
+                "command line is {bytes} bytes; the NDJSON limit is {MAX_NDJSON_LINE_BYTES}"
+            ),
+            Self::UnsupportedProtocol(version) => write!(f, "{}", version.unsupported_message()),
         }
     }
 }
@@ -389,7 +469,11 @@ impl std::error::Error for SessionError {
         match self {
             Self::Io(error) => Some(error),
             Self::Engine(error) => Some(error),
-            Self::Protocol(_) | Self::ReadTimeout(_) => None,
+            Self::Protocol(_)
+            | Self::ReadTimeout(_)
+            | Self::WriteTimeout(_)
+            | Self::CommandTooLarge { .. }
+            | Self::UnsupportedProtocol(_) => None,
         }
     }
 }
@@ -404,6 +488,25 @@ impl From<EngineError> for SessionError {
     fn from(value: EngineError) -> Self {
         Self::Engine(value)
     }
+}
+
+fn stdin_closed() -> SessionError {
+    SessionError::Io(stdio::Error::new(
+        stdio::ErrorKind::BrokenPipe,
+        "teml stdin is closed",
+    ))
+}
+
+/// Encode one command as its NDJSON line (newline included), enforcing the
+/// inclusive [`MAX_NDJSON_LINE_BYTES`] limit on the encoded bytes.
+fn encode_command_line(command: &Command) -> Result<Vec<u8>, SessionError> {
+    let mut line =
+        serde_json::to_vec(command).map_err(|error| SessionError::Protocol(error.to_string()))?;
+    if line.len() > MAX_NDJSON_LINE_BYTES {
+        return Err(SessionError::CommandTooLarge { bytes: line.len() });
+    }
+    line.push(b'\n');
+    Ok(line)
 }
 
 fn frame_format_arg(format: FrameFormat) -> &'static str {
@@ -516,6 +619,36 @@ mod tests {
         for case in &cases {
             assert_eq!(run_contract(case), case.events, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn outbound_lines_count_unescaped_utf8_bytes_with_an_inclusive_limit() {
+        // serde_json writes HTML and non-ASCII verbatim, so the counted bytes
+        // are exactly the bytes on the wire.
+        let line = encode_command_line(&Command::Char { ch: "<é&>".into() }).expect("small");
+        assert_eq!(line, "{\"type\":\"char\",\"char\":\"<é&>\"}\n".as_bytes());
+
+        let overhead = encode_command_line(&Command::Char { ch: String::new() })
+            .expect("empty")
+            .len()
+            - 1;
+        let at_limit = Command::Char {
+            ch: "x".repeat(MAX_NDJSON_LINE_BYTES - overhead),
+        };
+        assert_eq!(
+            encode_command_line(&at_limit)
+                .expect("limit is inclusive")
+                .len(),
+            MAX_NDJSON_LINE_BYTES + 1
+        );
+        // Two-byte characters must be counted as bytes, not chars.
+        let over = Command::Char {
+            ch: "é".repeat((MAX_NDJSON_LINE_BYTES - overhead) / 2 + 1),
+        };
+        assert!(matches!(
+            encode_command_line(&over),
+            Err(SessionError::CommandTooLarge { bytes }) if bytes > MAX_NDJSON_LINE_BYTES
+        ));
     }
 
     #[test]
