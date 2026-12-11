@@ -1,3 +1,4 @@
+import { StringDecoder } from "node:string_decoder";
 import { TERMINAL_CONTROL } from "../../render/ansi.js";
 
 export type TerminalKey =
@@ -291,17 +292,26 @@ export function createInputDecoder(): InputDecoder {
     return events;
   };
 
+  // Raw stdin reads can end inside a multi-byte UTF-8 character (a large
+  // paste spans many reads), so bytes are decoded as one stream: an
+  // incomplete sequence waits for the next chunk instead of becoming U+FFFD,
+  // however long the gap between reads.
+  let utf8 = new StringDecoder("utf8");
   return {
     push(chunk) {
-      pending += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      pending += typeof chunk === "string" ? chunk : utf8.write(chunk);
       return decode(false);
     },
+    // Called by the escape timer, so it only settles escape ambiguity. An
+    // incomplete UTF-8 sequence can never be a key on its own and stays
+    // buffered until the rest of the character arrives.
     flush() {
       return decode(true);
     },
     reset() {
       pending = "";
       inPaste = false;
+      utf8 = new StringDecoder("utf8");
     },
   };
 }

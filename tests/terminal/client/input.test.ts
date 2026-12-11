@@ -130,3 +130,17 @@ test("Shift+Tab (CSI Z) is distinct from Tab", () => {
     { type: "key", key: "shiftTab", modifiers: { ctrl: true } },
   ]);
 });
+
+test("a UTF-8 character split across reads decodes once, even after an escape-timer flush", () => {
+  const decoder = createInputDecoder();
+  const bytes = Buffer.from("é🙂", "utf8");
+  const events = [
+    ...decoder.push(bytes.subarray(0, 1)),
+    ...decoder.flush(),
+    ...decoder.push(bytes.subarray(1, 4)),
+    ...decoder.flush(),
+    ...decoder.push(bytes.subarray(4)),
+    ...decoder.flush(),
+  ];
+  expect(events.map((e) => (e.type === "char" ? e.char : e.type)).join("")).toBe("é🙂");
+});
