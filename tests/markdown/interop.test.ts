@@ -221,3 +221,12 @@ test("Markdown serializer escapes line starts, raw HTML, references and tildes",
     expect(reparsed, `${JSON.stringify(value)} -> ${out}`).toEqual(original);
   }
 });
+
+test("Markdown list items that open with a nested list, or are empty, keep their markers", () => {
+  for (const source of ["- - a\n- b\n", "1. - a\n2. b\n", "-\n- b\n", "- -\n- b\n"]) {
+    const doc = normalize(parseMarkdown(source, new Diagnostics()));
+    const out = serializeMarkdown(doc, new Diagnostics());
+    expect(out).toBe(source);
+    expect(normalize(parseMarkdown(out, new Diagnostics()))).toEqual(doc);
+  }
+});

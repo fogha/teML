@@ -105,7 +105,11 @@ function serializeMdListItem(
 
   for (const b of item.blocks) {
     if (b.type === "list") {
-      lines.push(serializeMdList(b, contentIndent, diags));
+      const nested = serializeMdList(b, contentIndent, diags);
+      // A nested list that opens the item shares the marker's line
+      // ("- - a"); on its own line it would lose the item's marker and
+      // reparse as a sibling of the outer list.
+      lines.push(lines.length === 0 ? pad + marker + nested.slice(contentIndent) : nested);
       continue;
     }
     const body = serializeMdBlock(b, diags);
@@ -116,6 +120,8 @@ function serializeMdListItem(
       lines.push(bodyLines.map((l) => contPad + l).join("\n"));
     }
   }
+  // An empty item still needs its marker, or it vanishes from the list.
+  if (lines.length === 0) return pad + marker.trimEnd();
   return lines.join("\n");
 }
 

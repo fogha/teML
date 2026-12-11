@@ -326,3 +326,12 @@ test("ordered lists with a zero or negative start serialize as ordered lists", (
     expect(reparsed.blocks[0]).toMatchObject({ type: "list", ordered: true, start: 0 });
   }
 });
+
+test("list items that open with a nested list, or are empty, keep their markers", () => {
+  for (const source of ["- - a\n- b\n", "1. - a\n2. b\n", "-\n- b\n", "- -\n- b\n"]) {
+    const doc = normalize(parseTeml(source, new Diagnostics()));
+    const out = serializeTeml(doc);
+    expect(out).toBe(source);
+    expect(normalize(parseTeml(out, new Diagnostics()))).toEqual(doc);
+  }
+});

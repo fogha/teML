@@ -120,7 +120,11 @@ function serializeListItem(
   for (let i = 0; i < item.blocks.length; i++) {
     const b = item.blocks[i]!;
     if (b.type === "list") {
-      lines.push(serializeList(b, contentIndent));
+      const nested = serializeList(b, contentIndent);
+      // A nested list that opens the item shares the marker's line
+      // ("- - a"); on its own line it would lose the item's marker and
+      // reparse as a sibling of the outer list.
+      lines.push(lines.length === 0 ? pad + marker + nested.slice(contentIndent) : nested);
       continue;
     }
     const body = serializeBlock(b);
@@ -131,6 +135,8 @@ function serializeListItem(
       lines.push(bodyLines.map((l) => contPad + l).join("\n"));
     }
   }
+  // An empty item still needs its marker, or it vanishes from the list.
+  if (lines.length === 0) return pad + marker.trimEnd();
   return lines.join("\n");
 }
 
