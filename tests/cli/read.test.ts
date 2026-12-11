@@ -1,4 +1,4 @@
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -272,4 +272,47 @@ describe("teml read", () => {
       expect(rendered).not.toContain("\x1b[31m");
     },
   );
+  test("a document's frontmatter base cannot redirect local links", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "teml-reader-base-"));
+    writeFileSync(
+      join(dir, "index.teml"),
+      "---\nbase: https://evil.test/\n---\n\n[Next](next.teml)\n",
+    );
+    writeFileSync(join(dir, "next.teml"), "# NEXT_DOCUMENT\n");
+    const { input, output, chunks } = ttyPair();
+    const openExternal = vi.fn(async () => undefined);
+    const running = executeRead(
+      join(dir, "index.teml"),
+      { color: false },
+      {
+        input,
+        output,
+        openExternal,
+      },
+    );
+    await waitForOutput(chunks, "Next");
+    input.write("\t\r");
+    await waitForOutput(chunks, "NEXT_DOCUMENT");
+    input.write("q");
+    expect(await running).toBe(0);
+    rmSync(dir, { recursive: true, force: true });
+    expect(openExternal).not.toHaveBeenCalled();
+    expect(chunks.join("")).not.toContain("evil.test");
+  });
+
+  test("a directory's own name is sanitized in the listing heading", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "teml-reader-dirname-"));
+    const dir = join(parent, "\u202edocs\u2066");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "a.teml"), "# A\n");
+    const { input, output, chunks } = ttyPair();
+    const running = executeRead(dir, { color: false }, { input, output });
+    await waitForOutput(chunks, "a.teml");
+    input.write("q");
+    expect(await running).toBe(0);
+    rmSync(parent, { recursive: true, force: true });
+    const rendered = chunks.join("");
+    expect(rendered).toContain("docs");
+    expect(rendered).not.toMatch(/[\u202e\u2066]/);
+  });
 });

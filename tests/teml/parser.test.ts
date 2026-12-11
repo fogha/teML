@@ -244,6 +244,27 @@ function firstHref(doc: ReturnType<typeof parseTeml>): string | undefined {
   return link?.type === "link" ? link.href : undefined;
 }
 
+test("frontmatter base: absolute bases apply, relative bases are rejected", () => {
+  const abs = parseTeml("---\nbase: https://example.com/docs/\n---\n\n[a](x.html)\n");
+  expect(firstHref(abs)).toBe("https://example.com/docs/x.html");
+  const d = new Diagnostics();
+  const rel = parseTeml("---\nbase: ../secrets\n---\n\n[a](x.html)\n", d);
+  expect(rel.meta.base).toBeUndefined();
+  expect(firstHref(rel)).toBe("x.html");
+  expect(d.has("frontmatter-base-rejected")).toBe(true);
+});
+
+test("frontmatter base is ignored when the host asks (the Reader)", () => {
+  const doc = parseTeml(
+    "---\nbase: https://example.com/\n---\n\n[a](x.html)\n",
+    new Diagnostics(),
+    {
+      sanitize: { ignoreDocumentBase: true },
+    },
+  );
+  expect(firstHref(doc)).toBe("x.html");
+});
+
 test("GFM tables are capped at the column budget", () => {
   const cols = 1100;
   const src = "|a".repeat(cols) + "|\n" + "|-".repeat(cols) + "|\n";

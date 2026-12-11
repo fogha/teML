@@ -76,6 +76,7 @@ export async function toDoc(
   source: string,
   name: string,
   flags: CliFlags,
+  sanitizeOverrides: Partial<SanitizeOpts> = {},
 ): Promise<{ doc: TDoc; diags: import("../core/diagnostics.js").Diagnostics }> {
   const { Diagnostics } = await import("../core/diagnostics.js");
   const { loadDocumentCompiler } = await import("../document/compiler.js");
@@ -84,7 +85,7 @@ export async function toDoc(
   const compiler = await loadDocumentCompiler(fmt);
   const doc = compiler.document(source, diags, {
     profile: flags.profile,
-    sanitize: sanitizeOpts(flags),
+    sanitize: { ...sanitizeOpts(flags), ...sanitizeOverrides },
     onStage: (stage, ms) => debugLog(flags, stage === "parse" ? `parse(${fmt})` : stage, ms),
   });
   return { doc, diags };

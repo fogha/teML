@@ -341,7 +341,8 @@ export function mdToBlocks(
   return blocks;
 }
 
-const META_STRING_KEYS = new Set(["title", "lang", "base"]);
+const META_STRING_KEYS = new Set(["title", "lang"]);
+const ABSOLUTE_BASE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const FRONTMATTER_THEMES = new Set(["dark", "light", "mono", "auto"]);
 const ROLE_STYLE_KEYS = new Set(["fg", "bg", "bold", "italic", "underline", "strike"]);
 const ANSI_COLORS = new Set([
@@ -455,6 +456,22 @@ export function extractMeta(tree: Root, diags: Diagnostics): Meta {
       }
       continue;
     }
+    if (key === "base") {
+      const base = typeof value === "string" ? sanitizeText(value).trim() : "";
+      // A relative base would resolve against the process working directory,
+      // which the document neither knows nor controls; only absolute bases
+      // (a URL with a scheme, or an absolute path) are meaningful.
+      if (base && (ABSOLUTE_BASE.test(base) || base.startsWith("/"))) {
+        meta.base = base;
+      } else {
+        diags.warn(
+          "frontmatter-base-rejected",
+          "frontmatter base must be an absolute URL or absolute path; ignored",
+          line,
+        );
+      }
+      continue;
+    }
     if (META_STRING_KEYS.has(key)) {
       if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
         (meta as Record<string, string>)[key] = sanitizeText(String(value));
@@ -474,7 +491,9 @@ export function mdastToTDoc(tree: Root, diags: Diagnostics, ctx: ParseContext = 
   const parseCtx: ParseContext = {
     sanitize: {
       ...ctx.sanitize,
-      base: ctx.sanitize?.base ?? meta.base,
+      // The Reader opts out of document-declared bases: it confines navigation
+      // to its own root and must not let frontmatter re-point relative links.
+      base: ctx.sanitize?.base ?? (ctx.sanitize?.ignoreDocumentBase ? undefined : meta.base),
       allowFile: ctx.sanitize?.allowFile,
     },
   };

@@ -1,7 +1,13 @@
 import { resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import type { DetailedLayout } from "../../src/layout/regions.js";
-import { ReaderSession, resolveReaderTarget, type ReaderEffect } from "../../src/reader/session.js";
+import {
+  ReaderSession,
+  confirmExternalLines,
+  resolveReaderTarget,
+  withinRoot,
+  type ReaderEffect,
+} from "../../src/reader/session.js";
 import type { Capabilities } from "../../src/terminal/capabilities.js";
 
 // The Reader resolves link targets through node:path, so these fixtures have to
@@ -275,5 +281,50 @@ describe("Reader navigation confinement", () => {
       kind: "rejected",
       reason: "link target has a malformed URI escape",
     });
+  });
+});
+
+describe("external link confirmation", () => {
+  const rows = (href: string, cols = 30, body = 12) =>
+    confirmExternalLines(href, cols, body).map((line) => line.map((s) => s.text).join(""));
+
+  test("shows the host on its own line and the full URL wrapped", () => {
+    const href = "https://example.test/a/very/long/path/that/does/not/fit";
+    const out = rows(href);
+    expect(out[1]).toBe("Host: example.test");
+    const urlStart = out.indexOf("URL:") + 1;
+    expect(out.slice(0, -2).every((r) => Array.from(r).length <= 30)).toBe(true);
+    expect(out.slice(urlStart, out.length - 2).join("")).toBe(href);
+  });
+
+  test("calls out userinfo that impersonates a host", () => {
+    const out = rows("https://trusted.example@evil.test/login", 40);
+    expect(out[1]).toBe("Host: evil.test");
+    expect(out.join("")).toContain("is a login name, not the site");
+  });
+
+  test("a URL too long for the overlay ends in a visible ellipsis", () => {
+    const out = rows("https://example.test/" + "x".repeat(500), 20, 8);
+    expect(out.length).toBeLessThanOrEqual(8);
+    expect(out.some((r) => r.endsWith("…"))).toBe(true);
+    expect(out[out.length - 1]).toContain("Escape");
+  });
+
+  test("the session renders the confirmation through the overlay", () => {
+    const reader = session();
+    reader.handle({ type: "key", key: "tab" });
+    reader.handle({ type: "key", key: "tab" });
+    const effects = reader.handle({ type: "key", key: "enter" });
+    expect(JSON.stringify(effectOf(effects, "frame")?.frame.lines)).toContain("Host: example.test");
+  });
+});
+
+describe("withinRoot", () => {
+  test("checks path segments, not string prefixes", () => {
+    expect(withinRoot(root, root)).toBe(true);
+    expect(withinRoot(root, docPath("..notes.md"))).toBe(true);
+    expect(withinRoot(root, docPath("sub", "x.md"))).toBe(true);
+    expect(withinRoot(root, resolve(root, ".."))).toBe(false);
+    expect(withinRoot(root, resolve(root, "..", "other", "x.md"))).toBe(false);
   });
 });

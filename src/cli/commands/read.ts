@@ -8,7 +8,7 @@ import { isWindowsDrivePath } from "../../core/href.js";
 import { sanitizeLabel } from "../../core/sanitize.js";
 import { layoutDocumentDetailed } from "../../layout/regions.js";
 import type { LayoutOpts } from "../../layout/opts.js";
-import { ReaderSession, type ReaderEffect } from "../../reader/session.js";
+import { ReaderSession, withinRoot, type ReaderEffect } from "../../reader/session.js";
 import { detectCapabilities, type Capabilities } from "../../terminal/capabilities.js";
 import { createTerminalDriver, type TerminalDriver } from "../../terminal/client/driver.js";
 import type { TerminalInputEvent } from "../../terminal/client/input.js";
@@ -40,9 +40,15 @@ export type ReadRuntimeOptions = {
   openExternal?: (url: string) => Promise<void>;
 };
 
+/** Display name of a path: file and directory names are attacker-chosen
+ * strings, so they pass the label sanitizer before entering the AST. */
+function displayName(target: string): string {
+  return sanitizeLabel(path.basename(target) || target);
+}
+
 function directoryDocument(directory: string, root: string): TDoc {
   const blocks: TDoc["blocks"] = [
-    { type: "heading", level: 1, children: [text(path.basename(directory) || directory)] },
+    { type: "heading", level: 1, children: [text(displayName(directory))] },
   ];
   if (directory !== root) {
     blocks.push({
@@ -89,7 +95,7 @@ function directoryDocument(directory: string, root: string): TDoc {
       children: [text("No readable documents in this directory.")],
     });
   }
-  return doc(blocks, { title: path.basename(directory) || directory });
+  return doc(blocks, { title: displayName(directory) });
 }
 
 function explicitRoot(base: string): string {
@@ -139,15 +145,12 @@ async function loadDocument(
   flags: CliFlags,
 ): Promise<LoadedDocument> {
   const resolved = realpathSync(path.resolve(target));
-  const relative = path.relative(root, resolved);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
-    throw new Error("target is outside the document root");
-  }
+  if (!withinRoot(root, resolved)) throw new Error("target is outside the document root");
   const stats = statSync(resolved);
   if (stats.isDirectory()) {
     return {
       path: resolved,
-      title: path.basename(resolved) || resolved,
+      title: displayName(resolved),
       doc: directoryDocument(resolved, root),
       diags: new Diagnostics(),
     };
@@ -155,11 +158,17 @@ async function loadDocument(
   if (!stats.isFile()) throw new Error("target is not a regular file");
   const source = readFileSync(resolved, "utf8");
   // Runtime activation performs fixed-root confinement. Keeping relative hrefs
-  // here avoids turning ordinary local links into disabled file: URLs.
-  const parsed = await toDoc(source, resolved, { ...flags, base: undefined });
+  // here avoids turning ordinary local links into disabled file: URLs, and a
+  // document's own frontmatter `base` is ignored for the same reason.
+  const parsed = await toDoc(
+    source,
+    resolved,
+    { ...flags, base: undefined },
+    { ignoreDocumentBase: true },
+  );
   return {
     path: resolved,
-    title: parsed.doc.meta.title ?? path.basename(resolved),
+    title: parsed.doc.meta.title ?? displayName(resolved),
     doc: parsed.doc,
     diags: parsed.diags,
   };
@@ -211,10 +220,7 @@ export async function executeRead(
       : statSync(initialPath).isDirectory()
         ? initialPath
         : path.dirname(initialPath);
-    const relative = path.relative(root, initialPath);
-    if (relative.startsWith("..") || path.isAbsolute(relative)) {
-      throw new Error("initial document is outside --base");
-    }
+    if (!withinRoot(root, initialPath)) throw new Error("initial document is outside --base");
   } catch (cause) {
     error.write(
       `teml: error: cannot open ${file}: ${cause instanceof Error ? cause.message : String(cause)}\n`,
@@ -244,9 +250,12 @@ export async function executeRead(
     true,
     output.columns,
   );
-  const baseTheme = flags.theme
-    ? loadTheme(flags.theme, loaded.diags)
-    : loadDocumentTheme(loaded.doc.meta.theme, loaded.diags);
+  // An explicit --theme applies to the whole session. Otherwise each document's
+  // frontmatter `theme:` (built-in themes only) applies while it is shown.
+  const sessionTheme = flags.theme ? loadTheme(flags.theme, loaded.diags) : undefined;
+  const themeFor = (document: LoadedDocument): Theme =>
+    sessionTheme ?? loadDocumentTheme(document.doc.meta.theme, document.diags);
+  let baseTheme = themeFor(loaded);
   let laidOut = layoutLoaded(loaded, flags, caps, baseTheme);
   const reader = new ReaderSession({
     rootPath: root,
@@ -343,7 +352,12 @@ export async function executeRead(
             try {
               loaded = await loadDocument(effect.path, root, flags);
               visited.add(loaded.diags);
+              baseTheme = themeFor(loaded);
               laidOut = layoutLoaded(loaded, flags, caps, baseTheme);
+              reader.setStyles({
+                focusStyle: resolveRole(laidOut.theme, "focus", loaded.diags),
+                statusStyle: resolveRole(laidOut.theme, "muted", loaded.diags),
+              });
               await applyEffects(
                 reader.setDocument(
                   loaded.path,

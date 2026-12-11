@@ -20,6 +20,12 @@ export type SanitizeOpts = {
   allowFile?: boolean;
   /** Document base for relative resolution (handled in href.ts). */
   base?: string;
+  /**
+   * Ignore a `base` declared by the document itself (frontmatter). The Reader
+   * sets this: it confines navigation to its own fixed root, so a document
+   * must not be able to re-point where its relative links resolve.
+   */
+  ignoreDocumentBase?: boolean;
 };
 
 function isControlCodePoint(cp: number): boolean {
