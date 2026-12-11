@@ -54,7 +54,8 @@ const ANSI16_RGB: [number, number, number][] = [
 function hasControlChars(s: string): boolean {
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
-    if (c < 0x20 || c === 0x7f) return true;
+    // C1 controls (0x80–0x9f) include single-byte CSI/OSC/ST in 8-bit terminals.
+    if (c < 0x20 || (c >= 0x7f && c <= 0x9f)) return true;
   }
   return false;
 }
@@ -105,8 +106,13 @@ function colorCode(color: Color, mode: ColorMode, fg: boolean): number[] {
       const n = rgbToAnsi256(r, g, b);
       return fg ? [38, 5, n] : [48, 5, n];
     }
+    // Bright entries use the aixterm 90–97 / 100–107 codes, exactly like the
+    // named bright colors above. Encoding brightness as SGR 1 (bold) would set
+    // an attribute the style diff never tracks, so it would leak onto every
+    // following span, and on a background it would embolden the foreground.
     const n = rgbToAnsi16(r, g, b);
-    return fg ? [30 + (n % 8), ...(n >= 8 ? [1] : [])] : [40 + (n % 8), ...(n >= 8 ? [1] : [])];
+    const base = n < 8 ? 30 + n : 90 + (n - 8);
+    return [fg ? base : base + 10];
   }
   return [];
 }

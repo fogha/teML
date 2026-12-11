@@ -67,9 +67,23 @@ function shiftSemanticRows(opts: LayoutOpts, startIndex: number, rowOffset: numb
   }
 }
 
+/**
+ * Every box-drawing, block, and geometric glyph layout uses for decoration
+ * (U+2500–U+25FF, "•", "…") is East Asian Width "Ambiguous". When the terminal
+ * renders those as two cells, layout's one-glyph-per-cell decoration math
+ * (rules, borders, bars, gutters) would produce lines twice the target width,
+ * so decorations degrade to their ASCII forms instead. Applied at both layout
+ * entry points; nested calls see the already-degraded caps and skip the copy.
+ */
+function decorationSafe(opts: LayoutOpts): LayoutOpts {
+  if (!opts.caps.unicode || !opts.caps.ambiguousWide) return opts;
+  return { ...opts, caps: { ...opts.caps, unicode: false } };
+}
+
 // ---- blocks → lines -------------------------------------------------------
 
-export function layoutBlock(b: Block, opts: LayoutOpts, indent = 0): Line[] {
+export function layoutBlock(b: Block, rawOpts: LayoutOpts, indent = 0): Line[] {
+  const opts = decorationSafe(rawOpts);
   const { width, theme, caps, diags } = opts;
   const m = measureOpts(opts);
   switch (b.type) {
@@ -607,7 +621,7 @@ function layoutBlocks(
 
 export function layoutDocument(docNode: TDoc, opts: LayoutOpts): Line[] {
   const footnotes = buildFootnoteIndex(docNode.blocks, opts.diags);
-  const layoutOpts: LayoutOpts = { ...opts, footnotes };
+  const layoutOpts: LayoutOpts = { ...decorationSafe(opts), footnotes };
   const visible = docNode.blocks.filter((b) => b.type !== "footnoteDefinition");
   const out: Line[] = [];
   let visualRow = 0;
