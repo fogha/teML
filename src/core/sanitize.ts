@@ -12,6 +12,12 @@ const STRIP =
 const TAG_CHARS = /[\u{e0000}-\u{e007f}]/u;
 const TAG_SEQUENCE_OR_TAG = /(\u{1f3f4}[\u{e0020}-\u{e007e}]+\u{e007f})|[\u{e0000}-\u{e007f}]/gu;
 const PICTO = /\p{Extended_Pictographic}/u;
+/** What may sit between an emoji and the ZWJ that joins it to the next one:
+ * presentation selectors (🏳️‍🌈, ❤️‍🔥) and skin-tone modifiers (👩🏽‍💻). */
+function isEmojiTrailer(c: string): boolean {
+  const cp = c.codePointAt(0) ?? 0;
+  return cp === 0xfe0e || cp === 0xfe0f || (cp >= 0x1f3fb && cp <= 0x1f3ff);
+}
 const SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
 const ALLOWED = new Set(["http", "https", "mailto"]);
 
@@ -63,7 +69,8 @@ function stripTagChars(s: string): string {
  * Strip control characters, C1 controls, bidi controls and stray zero-width
  * characters. Keeps \n. In prose mode tabs collapse to a space; in code mode
  * tabs expand to 4 spaces. ZWJ survives only between pictographic neighbors
- * (emoji sequences).
+ * (emoji sequences), looking past a presentation selector or skin-tone
+ * modifier on its left.
  */
 export function sanitizeText(s: string, mode: "prose" | "code" = "prose"): string {
   const chars = Array.from(s);
@@ -71,7 +78,9 @@ export function sanitizeText(s: string, mode: "prose" | "code" = "prose"): strin
   for (let i = 0; i < chars.length; i++) {
     const c = chars[i];
     if (c === "\u200d") {
-      const prev = chars[i - 1] ?? "";
+      let p = i - 1;
+      while (p >= 0 && isEmojiTrailer(chars[p]!)) p--;
+      const prev = chars[p] ?? "";
       const next = chars[i + 1] ?? "";
       if (PICTO.test(prev) && PICTO.test(next)) joined += c;
       continue;

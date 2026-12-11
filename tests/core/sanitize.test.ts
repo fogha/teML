@@ -98,3 +98,18 @@ test("sanitizeText keeps ZWJ only when both neighbours are pictographic", () => 
   expect(sanitizeText("x\u200d👩")).toBe("x👩");
   expect(sanitizeText("👩\u200d\u200d💻")).toBe("👩💻");
 });
+
+test("sanitizeText keeps ZWJ sequences whose emoji carry a selector or skin tone", () => {
+  // 🏳️‍🌈 ❤️‍🔥 👩🏽‍💻 👁️‍🗨️: the ZWJ follows U+FE0F or a skin-tone modifier.
+  for (const seq of [
+    "\u{1f3f3}\ufe0f\u200d\u{1f308}",
+    "\u2764\ufe0f\u200d\u{1f525}",
+    "\u{1f469}\u{1f3fd}\u200d\u{1f4bb}",
+    "\u{1f441}\ufe0f\u200d\u{1f5e8}\ufe0f",
+  ]) {
+    expect(sanitizeText(seq)).toBe(seq);
+  }
+  // A selector or modifier alone does not license a joiner in plain text.
+  expect(sanitizeText("x\ufe0f\u200dy")).toBe("x\ufe0fy");
+  expect(sanitizeText("x\u{1f3fd}\u200d\u{1f469}")).toBe("x\u{1f3fd}\u{1f469}");
+});
