@@ -13,6 +13,8 @@ export default tseslint.config(
       "dist/**",
       ".sea/**",
       "coverage/**",
+      "reports/**",
+      ".stryker-tmp/**",
       ".vitest/**",
       "node_modules/**",
       "fixtures/**",
