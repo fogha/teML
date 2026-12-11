@@ -335,3 +335,10 @@ test("list items that open with a nested list, or are empty, keep their markers"
     expect(normalize(parseTeml(out, new Diagnostics()))).toEqual(doc);
   }
 });
+
+test("a document that opens with a thematic break does not serialize into frontmatter", () => {
+  const doc = normalize(parseTeml("***\n\nalpha\n\n---\n\n- beta\n", new Diagnostics()));
+  const out = serializeTeml(doc);
+  expect(out.startsWith("***")).toBe(true);
+  expect(normalize(parseTeml(out, new Diagnostics()))).toEqual(doc);
+});

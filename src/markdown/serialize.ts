@@ -380,7 +380,10 @@ export function serializeMarkdown(doc: TDoc, diags: Diagnostics): string {
       if (s.length) footnotes.push(s);
       continue;
     }
-    const s = serializeMdBlock(b, diags);
+    // A leading "---" would open YAML frontmatter on reparse and swallow
+    // everything up to the next rule; "***" is the same thematic break.
+    const s =
+      bodyParts.length === 0 && b.type === "thematicBreak" ? "***" : serializeMdBlock(b, diags);
     if (s.length) bodyParts.push(s);
   }
 

@@ -249,7 +249,11 @@ export function serializeTeml(docNode: TDoc): string {
   const parts: string[] = [];
   const fm = serializeFrontmatter(docNode.meta);
   if (fm) parts.push(fm);
-  for (const b of docNode.blocks) parts.push(serializeBlock(b));
+  for (const b of docNode.blocks) {
+    // A leading "---" would open YAML frontmatter on reparse and swallow
+    // everything up to the next rule; "***" is the same thematic break.
+    parts.push(parts.length === 0 && b.type === "thematicBreak" ? "***" : serializeBlock(b));
+  }
   return parts.join("\n\n") + "\n";
 }
 

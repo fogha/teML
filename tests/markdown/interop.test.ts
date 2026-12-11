@@ -230,3 +230,19 @@ test("Markdown list items that open with a nested list, or are empty, keep their
     expect(normalize(parseMarkdown(out, new Diagnostics()))).toEqual(doc);
   }
 });
+
+test("a Markdown document that opens with a thematic break does not serialize into frontmatter", () => {
+  const doc = normalize(parseMarkdown("***\n\nalpha\n\n---\n\n- beta\n", new Diagnostics()));
+  const out = serializeMarkdown(doc, new Diagnostics());
+  expect(out.startsWith("***")).toBe(true);
+  expect(normalize(parseMarkdown(out, new Diagnostics()))).toEqual(doc);
+});
+
+// Upstream micromark-extension-frontmatter 2.0.0: an unclosed opening "---"
+// fence breaks the block after it, so this list parses as a paragraph. This
+// test documents the bug and starts failing once upstream fixes it; then
+// delete it (and the "***" restriction in the property generators).
+test.fails("upstream: a list after a leading '---' rule parses as a list", () => {
+  const doc = normalize(parseMarkdown("---\n\n- a\n", new Diagnostics()));
+  expect(doc.blocks.map((b) => b.type)).toEqual(["thematicBreak", "list"]);
+});
