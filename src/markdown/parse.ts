@@ -1,41 +1,32 @@
-// markdown/parse.ts — CommonMark + GFM frontend (no TeML directives/frontmatter).
+// markdown/parse.ts — CommonMark + GFM frontend (no TeML directives).
+// YAML frontmatter is recognized so it never renders as a rule plus text; its
+// metadata (title, theme, roles, …) is applied exactly as in TeML.
 
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
+import remarkFrontmatter from "remark-frontmatter";
 import type { Root } from "mdast";
 import { Diagnostics } from "../core/diagnostics.js";
 import type { TDoc } from "../core/ast.js";
-import {
-  delimiterRunFallback,
-  hasPathologicalDelimiterRun,
-  hasPathologicalNesting,
-  isStackOverflow,
-  parserOverflowFallback,
-  pathologicalNestingFallback,
-} from "../core/limits.js";
+import { guardedParse, literalDoc } from "../core/limits.js";
 import { mdastToTDoc, type ParseContext } from "../teml/mdast-to-tdoc.js";
 
-const processor = unified().use(remarkParse).use(remarkGfm);
+const processor = unified().use(remarkParse).use(remarkGfm).use(remarkFrontmatter, ["yaml"]);
 
-/** Parse Markdown source to mdast (no TeML extensions). */
-export function parseMarkdownToMdast(source: string): Root {
-  const normalized = source.replace(/\r\n?/g, "\n");
-  if (hasPathologicalNesting(normalized) || hasPathologicalDelimiterRun(normalized)) {
-    return {
-      type: "root",
-      children: [{ type: "code", lang: null, meta: null, value: normalized }],
-    };
-  }
-  try {
-    return processor.parse(normalized) as Root;
-  } catch (error) {
-    if (!isStackOverflow(error)) throw error;
-    return {
-      type: "root",
-      children: [{ type: "code", lang: null, meta: null, value: normalized }],
-    };
-  }
+function literalRoot(source: string): Root {
+  return { type: "root", children: [{ type: "code", lang: null, meta: null, value: source }] };
+}
+
+/** Parse Markdown source to mdast (no TeML extensions). Hostile input shapes
+ * degrade to a literal code node; pass `diags` to learn why. */
+export function parseMarkdownToMdast(source: string, diags?: Diagnostics): Root {
+  return guardedParse(
+    source,
+    diags,
+    (normalized) => processor.parse(normalized) as Root,
+    literalRoot,
+  );
 }
 
 export function parseMarkdown(
@@ -43,15 +34,10 @@ export function parseMarkdown(
   diags: Diagnostics = new Diagnostics(),
   ctx: ParseContext = {},
 ): TDoc {
-  const normalized = source.replace(/\r\n?/g, "\n");
-  // Deeply chained blockquote/list nesting makes remark-parse's per-line
-  // container-continuation check cost superlinear time; see core/limits.ts.
-  if (hasPathologicalNesting(normalized)) return pathologicalNestingFallback(normalized, diags);
-  if (hasPathologicalDelimiterRun(normalized)) return delimiterRunFallback(normalized, diags);
-  try {
-    return mdastToTDoc(processor.parse(normalized) as Root, diags, ctx);
-  } catch (error) {
-    if (!isStackOverflow(error)) throw error;
-    return parserOverflowFallback(normalized, diags);
-  }
+  return guardedParse(
+    source,
+    diags,
+    (normalized) => mdastToTDoc(processor.parse(normalized) as Root, diags, ctx),
+    literalDoc,
+  );
 }

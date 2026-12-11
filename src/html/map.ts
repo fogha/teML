@@ -8,6 +8,12 @@ import { sanitizeLabel, sanitizeText } from "../core/sanitize.js";
 import { processHref, type SanitizeOpts } from "../core/href.js";
 import { DIRECTIVE_REGISTRY } from "../teml/directives.js";
 import {
+  MAX_NESTING_DEPTH,
+  MAX_TABLE_CELLS,
+  MAX_TABLE_COLUMNS,
+  tableTruncated,
+} from "../core/limits.js";
+import {
   findContainerRule,
   findSpanRole,
   titleFromSelectors,
@@ -17,7 +23,42 @@ import {
 export type MapOptions = {
   profile?: Profile;
   sanitize?: SanitizeOpts;
+  /** @internal AST nesting depth of the nodes being mapped. */
+  depth?: number;
 };
+
+/** HTML's own ceilings for table cell spans (WHATWG tables processing model). */
+const MAX_COLSPAN = 1000;
+const MAX_ROWSPAN = 65534;
+
+/** Options for mapping one AST level further down. */
+function nested(opts: MapOptions): MapOptions {
+  return { ...opts, depth: (opts.depth ?? 0) + 1 };
+}
+
+function tooDeep(opts: MapOptions): boolean {
+  return (opts.depth ?? 0) >= MAX_NESTING_DEPTH;
+}
+
+function warnTooDeep(diags: Diagnostics): void {
+  diags.warnOnce(
+    "nesting-too-deep",
+    `HTML nests more than ${MAX_NESTING_DEPTH} levels deep; deeper content was flattened to plain text`,
+  );
+}
+
+/** Plain text of nodes, used once the nesting cap is reached. linkedom stores
+ * the tree as a flat linked list, so textContent does not recurse per level. */
+function flattenedText(nodes: Node[]): string {
+  return sanitizeText(collapseWhitespace(nodes.map((n) => n.textContent ?? "").join(" "))).trim();
+}
+
+/** Parse a table span attribute, clamped to [1, max] like the HTML spec. */
+function spanAttr(raw: string | undefined, max: number): number {
+  const n = parseInt(raw ?? "1", 10);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.min(n, max);
+}
 
 const VOID = new Set(["br", "hr", "img", "meta", "link"]);
 const BLOCK_WRAPPERS = new Set([
@@ -170,22 +211,39 @@ function mapNativeProgressLeaf(el: Element): Block {
   return { type: "leaf", name: "progress", attrs: leafAttrs };
 }
 
-/** Find an element by id via attribute equality (no CSS-selector interpolation, no getElementById dependency). */
-function findElementById(owner: Document, id: string): Element | undefined {
+type DocumentIndex = { byId: Map<string, Element>; labelFor: Map<string, Element> };
+const documentIndexes = new WeakMap<Document, DocumentIndex>();
+
+/** One pass over the document builds both lookups, so per-control label and
+ * id resolution is O(1) instead of a full-document scan per input. The first
+ * occurrence wins, as with the linear scans this replaces. Attribute equality
+ * is used throughout (no CSS-selector interpolation). */
+function documentIndex(owner: Document): DocumentIndex {
+  let index = documentIndexes.get(owner);
+  if (index) return index;
+  index = { byId: new Map(), labelFor: new Map() };
   for (const el of owner.querySelectorAll("[id]")) {
-    if (el.getAttribute("id") === id) return el;
+    const id = el.getAttribute("id");
+    if (id != null && !index.byId.has(id)) index.byId.set(id, el);
   }
-  return undefined;
+  for (const label of owner.querySelectorAll("label")) {
+    const target = label.getAttribute("for");
+    if (target != null && !index.labelFor.has(target)) index.labelFor.set(target, label);
+  }
+  documentIndexes.set(owner, index);
+  return index;
 }
 
-/** Find a <label for="id"> by exact attribute equality (no CSS-selector interpolation). */
+/** Find an element by id via the per-document index. */
+function findElementById(owner: Document, id: string): Element | undefined {
+  return documentIndex(owner).byId.get(id);
+}
+
+/** Find a <label for="id"> via the per-document index. */
 function findLabelFor(el: Element, id: string): Element | undefined {
   const owner = el.ownerDocument;
   if (!owner) return undefined;
-  for (const label of owner.querySelectorAll("label")) {
-    if (label.getAttribute("for") === id) return label;
-  }
-  return undefined;
+  return documentIndex(owner).labelFor.get(id);
 }
 
 function inInlineRow(el: Element): boolean {
@@ -380,7 +438,7 @@ function mapNativeDetails(el: Element, opts: MapOptions, diags: Diagnostics): Bl
     type: "container",
     name: "details",
     attrs,
-    children: mapBlocks(childNodesExcluding(el, new Set(["summary"])), opts, diags),
+    children: mapBlocks(childNodesExcluding(el, new Set(["summary"])), nested(opts), diags),
   };
 }
 
@@ -395,7 +453,7 @@ function mapNativeFigure(el: Element, opts: MapOptions, diags: Diagnostics): Blo
     type: "container",
     name: "figure",
     attrs,
-    children: mapBlocks(childNodesExcluding(el, new Set(["figcaption"])), opts, diags),
+    children: mapBlocks(childNodesExcluding(el, new Set(["figcaption"])), nested(opts), diags),
   };
 }
 
@@ -415,7 +473,7 @@ function mapDataTemlBlock(
         type: "container",
         name: directive,
         attrs,
-        children: mapBlocks([...el.childNodes], opts, diags),
+        children: mapBlocks([...el.childNodes], nested(opts), diags),
       },
     ];
   }
@@ -469,7 +527,22 @@ function collectBlockNodes(root: Element): Node[] {
   return nodes;
 }
 
-function mapInlineNodes(nodes: Node[], opts: MapOptions, diags: Diagnostics): Inline[] {
+/**
+ * `lineBreak` is what `<br>` becomes: "\n" (a hard break, as Markdown's
+ * `break` maps) in flowing text, and a space where a hard break cannot be laid
+ * out — headings, definition terms and table cells.
+ */
+function mapInlineNodes(
+  nodes: Node[],
+  opts: MapOptions,
+  diags: Diagnostics,
+  lineBreak = "\n",
+): Inline[] {
+  if (tooDeep(opts)) {
+    warnTooDeep(diags);
+    const value = sanitizeText(collapseWhitespace(nodes.map((n) => n.textContent ?? "").join("")));
+    return value ? [{ type: "text", value }] : [];
+  }
   const out: Inline[] = [];
   for (const n of nodes) {
     if (n.nodeType === 3) {
@@ -482,7 +555,7 @@ function mapInlineNodes(nodes: Node[], opts: MapOptions, diags: Diagnostics): In
     }
     if (n.nodeType !== 1) continue;
     const el = n as Element;
-    const kids = () => mapInlineNodes([...el.childNodes], opts, diags);
+    const kids = () => mapInlineNodes([...el.childNodes], nested(opts), diags, lineBreak);
     switch (tagName(el)) {
       case "strong":
       case "b":
@@ -499,7 +572,7 @@ function mapInlineNodes(nodes: Node[], opts: MapOptions, diags: Diagnostics): In
         out.push({ type: "code", value: sanitizeText(textOfElement(el), "code") });
         break;
       case "br":
-        out.push({ type: "text", value: " " });
+        out.push({ type: "text", value: lineBreak });
         break;
       case "a": {
         const href = processHref(getAttrs(el).href ?? "", opts.sanitize);
@@ -547,6 +620,11 @@ function inlineTextOf(nodes: Inline[]): string {
 }
 
 function mapBlocks(nodes: Node[], opts: MapOptions, diags: Diagnostics): Block[] {
+  if (tooDeep(opts)) {
+    warnTooDeep(diags);
+    const value = flattenedText(nodes);
+    return value ? [{ type: "paragraph", children: [{ type: "text", value }] }] : [];
+  }
   const blocks: Block[] = [];
   let inlineRun: Node[] = [];
 
@@ -566,6 +644,16 @@ function mapBlocks(nodes: Node[], opts: MapOptions, diags: Diagnostics): Block[]
     const el = n as Element;
     const tag = tagName(el);
 
+    // Spec rule 1: an explicit `data-teml` bridge wins over every native and
+    // profile mapping of the same element, so `<p data-teml="metric">` is a
+    // metric, not a paragraph.
+    const temlDirective = dataTemlDirective(el);
+    if (temlDirective) {
+      flushInline();
+      blocks.push(...(mapDataTemlBlock(el, temlDirective, opts, diags) ?? []));
+      continue;
+    }
+
     const hMatch = /^h([1-6])$/.exec(tag);
     if (hMatch) {
       flushInline();
@@ -577,7 +665,7 @@ function mapBlocks(nodes: Node[], opts: MapOptions, diags: Diagnostics): Block[]
       blocks.push({
         type: "heading",
         level: level as 1 | 2 | 3 | 4,
-        children: mapInlineNodes([...el.childNodes], opts, diags),
+        children: mapInlineNodes([...el.childNodes], opts, diags, " "),
       });
       continue;
     }
@@ -599,8 +687,9 @@ function mapBlocks(nodes: Node[], opts: MapOptions, diags: Diagnostics): Block[]
       flushInline();
       const codeEl = el.querySelector("code");
       const langMatch = codeEl ? /language-([\w-]+)/.exec(getAttrs(codeEl).class ?? "") : null;
-      const sourceEl = codeEl ?? el;
-      const value = sanitizeText((sourceEl.textContent ?? "").replace(/^\n|\n$/g, ""), "code");
+      // The whole <pre> is the code block: text outside a nested <code> (a
+      // shell prompt before the output, say) is part of it, not a wrapper.
+      const value = sanitizeText((el.textContent ?? "").replace(/^\n|\n$/g, ""), "code");
       blocks.push({ type: "codeBlock", language: langMatch?.[1], value });
       continue;
     }
@@ -610,13 +699,14 @@ function mapBlocks(nodes: Node[], opts: MapOptions, diags: Diagnostics): Block[]
       const items: ListItem[] = [];
       for (const child of el.children) {
         if (tagName(child) !== "li") continue;
-        items.push(mapListItem(child, opts, diags));
+        items.push(mapListItem(child, nested(opts), diags));
       }
-      const startAttr = getAttrs(el).start;
+      // HTML allows any integer start, including 0 and negatives.
+      const start = parseInt(getAttrs(el).start ?? "1", 10);
       blocks.push({
         type: "list",
         ordered: tag === "ol",
-        start: parseInt(startAttr ?? "1", 10) || 1,
+        start: Number.isSafeInteger(start) ? start : 1,
         items,
       });
       continue;
@@ -624,7 +714,7 @@ function mapBlocks(nodes: Node[], opts: MapOptions, diags: Diagnostics): Block[]
 
     if (tag === "blockquote") {
       flushInline();
-      blocks.push({ type: "quote", children: mapBlocks([...el.childNodes], opts, diags) });
+      blocks.push({ type: "quote", children: mapBlocks([...el.childNodes], nested(opts), diags) });
       continue;
     }
 
@@ -636,7 +726,7 @@ function mapBlocks(nodes: Node[], opts: MapOptions, diags: Diagnostics): Block[]
 
     if (tag === "dl") {
       flushInline();
-      blocks.push(...mapDl(el, opts, diags));
+      blocks.push(...mapDl(el, nested(opts), diags));
       continue;
     }
 
@@ -710,13 +800,6 @@ function mapBlocks(nodes: Node[], opts: MapOptions, diags: Diagnostics): Block[]
       continue;
     }
 
-    const temlDirective = dataTemlDirective(el);
-    if (temlDirective) {
-      flushInline();
-      blocks.push(...(mapDataTemlBlock(el, temlDirective, opts, diags) ?? []));
-      continue;
-    }
-
     if (tag === "details") {
       flushInline();
       blocks.push(mapNativeDetails(el, opts, diags));
@@ -743,7 +826,7 @@ function mapBlocks(nodes: Node[], opts: MapOptions, diags: Diagnostics): Block[]
         const title = titleFromSelectors(el, containerRule.titleFrom, diags);
         if (title) attrs.title = sanitizeText(title);
       }
-      let children = mapBlocks([...el.childNodes], opts, diags);
+      let children = mapBlocks([...el.childNodes], nested(opts), diags);
       if (
         attrs.title &&
         children[0]?.type === "heading" &&
@@ -773,7 +856,7 @@ function mapBlocks(nodes: Node[], opts: MapOptions, diags: Diagnostics): Block[]
         type: "container",
         name: "form",
         attrs,
-        children: mapBlocks([...el.childNodes], opts, diags),
+        children: mapBlocks([...el.childNodes], nested(opts), diags),
       });
       continue;
     }
@@ -846,7 +929,7 @@ function mapDl(el: Element, opts: MapOptions, diags: Diagnostics): Block[] {
     const tag = tagName(child);
     if (tag === "dt") {
       flushTerm();
-      pendingTerm = mapInlineNodes([...child.childNodes], opts, diags);
+      pendingTerm = mapInlineNodes([...child.childNodes], opts, diags, " ");
     } else if (tag === "dd") {
       if (!pendingTerm) continue;
       pendingDefs.push(mapBlocks([...child.childNodes], opts, diags));
@@ -858,56 +941,88 @@ function mapDl(el: Element, opts: MapOptions, diags: Diagnostics): Block[] {
   return [{ type: "definitionList", items }];
 }
 
-function mapTable(el: Element, opts: MapOptions, diags: Diagnostics): Block {
-  const rows: { header: boolean; cells: Inline[][] }[] = [];
-  const carry = new Map<string, Inline[]>();
+/** A cell's rowspan reaching into later rows: `width` columns starting at
+ * `col`, through `lastRow`. Kept as one record instead of one entry per
+ * covered cell so a huge span costs nothing until rows actually reach it. */
+type RowSpan = { col: number; width: number; firstRow: number; lastRow: number; content: Inline[] };
 
-  const walkRows = (node: Element, inHead: boolean) => {
+function mapTable(el: Element, opts: MapOptions, diags: Diagnostics): Block {
+  const trs: { tr: Element; inHead: boolean }[] = [];
+  const collectRows = (node: Element, inHead: boolean) => {
     for (const child of node.children) {
       const tag = tagName(child);
-      if (tag === "thead") walkRows(child, true);
-      else if (tag === "tbody" || tag === "tfoot") walkRows(child, false);
-      else if (tag === "tr") {
-        const cells: Inline[][] = [];
-        let header = inHead;
-        let col = 0;
-        const rowIndex = rows.length;
-
-        const takeCarry = () => {
-          while (carry.has(`${rowIndex},${col}`)) {
-            cells.push(carry.get(`${rowIndex},${col}`)!);
-            col++;
-          }
-        };
-
-        takeCarry();
-        for (const cell of child.children) {
-          if (tagName(cell) !== "th" && tagName(cell) !== "td") continue;
-          if (tagName(cell) === "th") header = true;
-          takeCarry();
-          const colspan = parseInt(getAttrs(cell).colspan ?? "1", 10) || 1;
-          const rowspan = parseInt(getAttrs(cell).rowspan ?? "1", 10) || 1;
-          if (colspan > 1 || rowspan > 1) {
-            diags.warnOnce("table-span-flattened", "table colspan/rowspan flattened");
-          }
-          const content = mapInlineNodes([...cell.childNodes], opts, diags);
-          cells.push(content);
-          for (let c = 1; c < colspan; c++) cells.push([]);
-          if (rowspan > 1) {
-            for (let r = 1; r < rowspan; r++) {
-              for (let c = 0; c < colspan; c++) {
-                carry.set(`${rowIndex + r},${col + c}`, r === 1 && c === 0 ? content : []);
-              }
-            }
-          }
-          col += colspan;
-        }
-        rows.push({ header, cells });
-      }
+      if (tag === "thead") collectRows(child, true);
+      else if (tag === "tbody" || tag === "tfoot") collectRows(child, false);
+      else if (tag === "tr") trs.push({ tr: child, inHead });
     }
   };
+  collectRows(el, false);
 
-  walkRows(el, false);
+  const rows: { header: boolean; cells: Inline[][] }[] = [];
+  const cellOpts = nested(opts);
+  let spans: RowSpan[] = [];
+  let totalCells = 0;
+  let truncated = false;
+
+  for (const [rowIndex, { tr, inHead }] of trs.entries()) {
+    // Materialized width and total size are both capped, so neither huge
+    // spans nor huge tables can allocate without bound.
+    const rowLimit = Math.min(MAX_TABLE_COLUMNS, MAX_TABLE_CELLS - totalCells);
+    if (rowLimit <= 0) {
+      truncated = true;
+      break;
+    }
+    spans = spans.filter((span) => span.lastRow >= rowIndex);
+    const carried = new Map(spans.map((span) => [span.col, span]));
+    const cells: Inline[][] = [];
+    let header = inHead;
+
+    const takeCarry = () => {
+      for (let span = carried.get(cells.length); span; span = carried.get(cells.length)) {
+        for (let c = 0; c < span.width && cells.length < rowLimit; c++) {
+          cells.push(rowIndex === span.firstRow + 1 && c === 0 ? span.content : []);
+        }
+        if (cells.length >= rowLimit) return;
+      }
+    };
+
+    takeCarry();
+    for (const cell of tr.children) {
+      if (tagName(cell) !== "th" && tagName(cell) !== "td") continue;
+      if (cells.length >= rowLimit) {
+        truncated = true;
+        break;
+      }
+      if (tagName(cell) === "th") header = true;
+      takeCarry();
+      if (cells.length >= rowLimit) {
+        truncated = true;
+        break;
+      }
+      const colspan = spanAttr(getAttrs(cell).colspan, MAX_COLSPAN);
+      // A rowspan never reaches past the table's last row.
+      const rowspan = Math.min(
+        spanAttr(getAttrs(cell).rowspan, MAX_ROWSPAN),
+        trs.length - rowIndex,
+      );
+      if (colspan > 1 || rowspan > 1) {
+        diags.warnOnce("table-span-flattened", "table colspan/rowspan flattened");
+      }
+      const col = cells.length;
+      const width = Math.min(colspan, rowLimit - col);
+      if (width < colspan) truncated = true;
+      const content = mapInlineNodes([...cell.childNodes], cellOpts, diags, " ");
+      cells.push(content);
+      for (let c = 1; c < width; c++) cells.push([]);
+      if (rowspan > 1) {
+        spans.push({ col, width, firstRow: rowIndex, lastRow: rowIndex + rowspan - 1, content });
+      }
+    }
+    totalCells += cells.length;
+    rows.push({ header, cells });
+  }
+
+  if (truncated) tableTruncated(diags);
   return { type: "table", align: [], rows };
 }
 

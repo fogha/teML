@@ -17,6 +17,7 @@ import type { Align, Block, Inline, ListItem, Meta, RoleStyle, TDoc } from "../c
 import type { Diagnostics } from "../core/diagnostics.js";
 import { sanitizeText } from "../core/sanitize.js";
 import { processHref, type SanitizeOpts } from "../core/href.js";
+import { MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, tableTruncated } from "../core/limits.js";
 import {
   isKnownContainer,
   isKnownInlineDirective,
@@ -255,11 +256,25 @@ function mdToBlock(node: Content, diags: Diagnostics, ctx: ParseContext): Block 
     case "thematicBreak":
       return { type: "thematicBreak" };
     case "table": {
-      const rows = node.children.map((row, i) => ({
-        header: i === 0,
-        cells: row.children.map((cell) => mdToInlines(cell.children, diags, ctx)),
-      }));
-      return { type: "table", align: (node.align ?? []).map(mdAlign), rows };
+      const rows: { header: boolean; cells: Inline[][] }[] = [];
+      let cells = 0;
+      let truncated = false;
+      for (const [i, row] of node.children.entries()) {
+        const width = Math.min(row.children.length, MAX_TABLE_COLUMNS);
+        if (width < row.children.length) truncated = true;
+        if (cells + width > MAX_TABLE_CELLS) {
+          truncated = true;
+          break;
+        }
+        cells += width;
+        rows.push({
+          header: i === 0,
+          cells: row.children.slice(0, width).map((cell) => mdToInlines(cell.children, diags, ctx)),
+        });
+      }
+      if (truncated) tableTruncated(diags, line);
+      const align = (node.align ?? []).slice(0, MAX_TABLE_COLUMNS).map(mdAlign);
+      return { type: "table", align, rows };
     }
     case "containerDirective": {
       const name = node.name;

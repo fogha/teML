@@ -236,3 +236,32 @@ test("parseInline keeps a pathological fragment as literal text", () => {
   expect(Date.now() - t0).toBeLessThan(parseGuardBudgetMs(1000));
   expect(d.has("pathological-inline-rejected")).toBe(true);
 });
+
+function firstHref(doc: ReturnType<typeof parseTeml>): string | undefined {
+  const para = doc.blocks[0];
+  if (para?.type !== "paragraph") return undefined;
+  const link = para.children.find((n) => n.type === "link");
+  return link?.type === "link" ? link.href : undefined;
+}
+
+test("GFM tables are capped at the column budget", () => {
+  const cols = 1100;
+  const src = "|a".repeat(cols) + "|\n" + "|-".repeat(cols) + "|\n";
+  const d = new Diagnostics();
+  const doc = parseTeml(src, d);
+  // Too wide for the pre-scan: rejected to literal text, never materialized.
+  expect(d.has("pathological-table-rejected")).toBe(true);
+  expect(doc.blocks[0]).toMatchObject({ type: "codeBlock" });
+});
+
+test("mdast tables are truncated to the column budget when mapped", () => {
+  const cell = { type: "tableCell", children: [{ type: "text", value: "a" }] };
+  const row = { type: "tableRow", children: Array.from({ length: 1100 }, () => cell) };
+  const tree = { type: "root", children: [{ type: "table", align: [], children: [row, row] }] };
+  const d = new Diagnostics();
+  const doc = mdastToTDoc(tree as unknown as Parameters<typeof mdastToTDoc>[0], d);
+  const table = doc.blocks[0];
+  if (table?.type !== "table") throw new Error("expected table");
+  expect(table.rows.every((r) => r.cells.length === 1000)).toBe(true);
+  expect(d.has("table-truncated")).toBe(true);
+});

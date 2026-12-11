@@ -90,7 +90,7 @@ test("pathological documents degrade through the built CLI", () => {
       {
         name: "nested.html",
         source: "<div>".repeat(5_000) + "x" + "</div>".repeat(5_000),
-        diagnostic: "nests inline markup too deeply for the parser",
+        diagnostic: "HTML nests elements more than 4096 levels deep",
         output: "<div><div>",
       },
     ];

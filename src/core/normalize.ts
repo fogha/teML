@@ -3,6 +3,7 @@
 import type { Block, DefinitionItem, Inline, ListItem, TDoc } from "./ast.js";
 import { inlineText } from "./ast.js";
 import type { Diagnostics } from "./diagnostics.js";
+import { capNestingDepth } from "./depth.js";
 import { buildFootnoteIndex } from "./footnotes.js";
 import { sanitizeText } from "./sanitize.js";
 import { isFocusableContainer, isFocusableLeaf, isKnownContainer } from "../teml/directives.js";
@@ -316,7 +317,7 @@ function normalizeBlock(
 }
 
 export function normalize(docNode: TDoc, diags?: Diagnostics): TDoc {
-  const blocks = normalizeBlocks(docNode.blocks, diags);
+  const blocks = normalizeBlocks(capNestingDepth(docNode.blocks, diags), diags);
   if (diags) buildFootnoteIndex(blocks, diags);
   return { meta: docNode.meta, blocks };
 }
@@ -327,5 +328,5 @@ export function normalizeFragment(
   diags?: Diagnostics,
   context: NormalizeFragmentContext = {},
 ): Block[] {
-  return normalizeBlocks(blocks, diags, context);
+  return normalizeBlocks(capNestingDepth(blocks, diags), diags, context);
 }

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Diagnostics, inlineText, normalize } from "../../src/core/index.js";
 import { htmlToDoc } from "../../src/html/index.js";
-import { parseHtml } from "../../src/html/parse.js";
+import { estimatedHtmlDepth, parseHtml } from "../../src/html/parse.js";
 import { extractContent } from "../../src/html/extract.js";
 import { htmlToDocFromRoot } from "../../src/html/map.js";
 import { loadProfile } from "../../src/html/profiles/loader.js";
@@ -233,4 +233,125 @@ test("textarea content decodes entities once without interpreting escaped markup
     diags,
   );
   expect(JSON.stringify(result)).toContain('"value":"<b>A & B</b> &lt;tag&gt; "');
+});
+
+function tableOf(doc: ReturnType<typeof htmlToDoc>) {
+  const table = doc.blocks.find((b) => b.type === "table");
+  if (table?.type !== "table") throw new Error("no table");
+  return table;
+}
+
+test("table spans are clamped and the materialized grid is bounded", () => {
+  const diags = new Diagnostics();
+  const t0 = Date.now();
+  const doc = htmlToDoc(
+    '<table><tr><td rowspan="999999999" colspan="999999999">x</td><td>y</td></tr>' +
+      "<tr><td>a</td></tr></table>",
+    diags,
+  );
+  expect(Date.now() - t0).toBeLessThan(5000);
+  const table = tableOf(doc);
+  expect(table.rows).toHaveLength(2);
+  for (const row of table.rows) expect(row.cells.length).toBeLessThanOrEqual(1000);
+  expect(diags.has("table-truncated")).toBe(true);
+});
+
+test("colspan and rowspan above the HTML limits are clamped like a browser, without truncation", () => {
+  // HTML clamps colspan to 1000 and rowspan to 65534. A span at or above the
+  // limit is a legal (clamped) span, so it fills the row without a warning.
+  const diags = new Diagnostics();
+  const doc = htmlToDoc(
+    '<table><tr><td colspan="5000">x</td></tr><tr><td>a</td></tr></table>',
+    diags,
+  );
+  const table = tableOf(doc);
+  expect(table.rows[0]!.cells).toHaveLength(1000);
+  expect(diags.has("table-truncated")).toBe(false);
+});
+
+test("a huge table is truncated to the cell budget with a diagnostic", () => {
+  const diags = new Diagnostics();
+  const row = "<tr>" + '<td colspan="1000">x</td>'.repeat(2) + "</tr>";
+  const doc = htmlToDoc(`<table>${row.repeat(150)}</table>`, diags);
+  const cells = tableOf(doc).rows.reduce((n, r) => n + r.cells.length, 0);
+  expect(cells).toBeLessThanOrEqual(100_000);
+  expect(diags.has("table-truncated")).toBe(true);
+});
+
+test("deep element nesting is flattened instead of overflowing the stack", () => {
+  const diags = new Diagnostics();
+  const depth = 1500; // 3000 elements: past the mapper cap, under MAX_SOURCE_DEPTH
+  const doc = htmlToDoc(
+    "<main>" +
+      "<div><blockquote>".repeat(depth) +
+      "deep text" +
+      "</blockquote></div>".repeat(depth) +
+      "</main>",
+    diags,
+  );
+  expect(diags.has("nesting-too-deep")).toBe(true);
+  expect(JSON.stringify(doc)).toContain("deep text");
+});
+
+test("pathologically deep HTML is refused before parse5's quadratic tree builder", () => {
+  const diags = new Diagnostics();
+  const src = "<div>".repeat(50_000) + "x";
+  const t0 = Date.now();
+  const doc = htmlToDoc(src, diags);
+  expect(Date.now() - t0).toBeLessThan(5000);
+  expect(diags.has("pathological-nesting-rejected")).toBe(true);
+  expect(doc.blocks).toEqual([{ type: "codeBlock", value: src }]);
+  // Long flat lists of unclosed optional-end elements are not "deep".
+  expect(estimatedHtmlDepth("<ul>" + "<li>x".repeat(10_000) + "</ul>")).toBe(1);
+});
+
+test("labels and ids resolve through a per-document index", () => {
+  const diags = new Diagnostics();
+  const fields = Array.from(
+    { length: 3000 },
+    (_, i) => `<label for="f${i}">Field ${i}</label><input id="f${i}" name="f${i}">`,
+  ).join("");
+  const t0 = Date.now();
+  const doc = htmlToDoc(`<form>${fields}</form>`, diags);
+  expect(Date.now() - t0).toBeLessThan(10_000);
+  const dump = JSON.stringify(doc);
+  expect(dump).toContain('"label":"Field 0"');
+  expect(dump).toContain('"label":"Field 2999"');
+});
+
+test("pre keeps text outside its inner code element", () => {
+  const doc = htmlToDoc("<pre>$ run\n<code>out</code></pre>", new Diagnostics());
+  expect(doc.blocks[0]).toMatchObject({ type: "codeBlock", value: "$ run\nout" });
+});
+
+test("ordered list start accepts zero and negative values", () => {
+  for (const [start, expected] of [
+    ["0", 0],
+    ["-2", -2],
+    ["abc", 1],
+  ] as const) {
+    const doc = htmlToDoc(`<ol start="${start}"><li>a</li></ol>`, new Diagnostics());
+    expect(doc.blocks[0]).toMatchObject({ type: "list", ordered: true, start: expected });
+  }
+});
+
+test("data-teml is honoured before tag-specific mapping", () => {
+  const doc = htmlToDoc('<p data-teml="metric" data-label="Users">42</p>', new Diagnostics());
+  expect(doc.blocks[0]).toMatchObject({
+    type: "leaf",
+    name: "metric",
+    attrs: { label: "Users", value: "42" },
+  });
+});
+
+test("<br> is a hard line break in prose and a space in table cells and headings", () => {
+  const doc = normalize(
+    htmlToDoc(
+      "<p>one<br>two</p><h2>a<br>b</h2><table><tr><th>h</th></tr><tr><td>c<br>d</td></tr></table>",
+      new Diagnostics(),
+    ),
+  );
+  expect(inlineText((doc.blocks[0] as { children: never[] }).children)).toBe("one\ntwo");
+  expect(inlineText((doc.blocks[1] as { children: never[] }).children)).toBe("a b");
+  expect(inlineText(tableOf(doc).rows[1]!.cells[0]!)).toBe("c d");
 });
