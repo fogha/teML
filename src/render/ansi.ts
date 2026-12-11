@@ -71,9 +71,11 @@ function colorDist(a: [number, number, number], b: [number, number, number]): nu
 
 function rgbToAnsi256(r: number, g: number, b: number): number {
   if (r === g && g === b) {
-    if (r < 8) return 16;
-    if (r > 248) return 231;
-    return Math.round(((r - 8) / 247) * 24) + 232;
+    // Nearest of cube black (0), the xterm gray ramp 8 + 10k for k = 0..23
+    // (indices 232–255), and cube white (255); cutoffs are the midpoints.
+    if (r < 4) return 16;
+    if (r > 246) return 231;
+    return Math.max(0, Math.min(23, Math.round((r - 8) / 10))) + 232;
   }
   return (
     16 + 36 * Math.round((r / 255) * 5) + 6 * Math.round((g / 255) * 5) + Math.round((b / 255) * 5)
