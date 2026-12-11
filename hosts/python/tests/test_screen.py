@@ -202,3 +202,37 @@ def test_patch_row_budget_rejects_excess_before_allocation() -> None:
     screen.apply(PatchFrame(seq=2, focused_id=None, rows=10_000, patches=()))
     assert screen.last_seq == 2
     assert len(screen.rows) == 10_000
+
+
+def test_full_frame_without_metadata_keeps_the_advertised_metadata() -> None:
+    screen = ScreenBuffer(PreferredFrame.PLAIN)
+    screen.apply(
+        FullFrame(
+            seq=1,
+            focused_id=None,
+            plain="a\n",
+            ansi=None,
+            protocol=ProtocolVersion(major=1, minor=6),
+            capabilities=("scroll", "patches"),
+        )
+    )
+    screen.apply(FullFrame(seq=2, focused_id=None, plain="b\n", ansi=None))
+    assert screen.protocol == ProtocolVersion(major=1, minor=6)
+    assert screen.capabilities == ["scroll", "patches"]
+    assert screen.has_capability("scroll")
+
+
+def test_a_different_protocol_major_is_rejected_without_changing_the_buffer() -> None:
+    screen = ScreenBuffer(PreferredFrame.PLAIN)
+    with pytest.raises(ValueError, match="protocol major 2; this host supports major 1"):
+        screen.apply(
+            FullFrame(
+                seq=1,
+                focused_id=None,
+                plain="a\n",
+                ansi=None,
+                protocol=ProtocolVersion(major=2, minor=0),
+            )
+        )
+    assert screen.last_seq == 0
+    assert screen.rows == []

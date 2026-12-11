@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from teml_host.app import Context, Values, run, run_headless
 from teml_host.engine import EngineInfo, engine_invocation, is_javascript_entry, resolve_engine
-from teml_host.paint import paint
+from teml_host.paint import Painter, paint
 from teml_host.screen import PreferredFrame, ScreenBuffer, ScrollRegion, Viewport
-from teml_host.session import Session, SessionError, SessionTimeout
+from teml_host.session import Session, SessionError, SessionTimeout, SessionWriteTimeout
 from teml_host.terminal import (
+    InputDecoder,
     MouseGuard,
+    SignalGuard,
     PosixStdinEvents,
     ScriptedStdinEvents,
     TermGuard,
@@ -85,7 +87,11 @@ __all__ = [
     "FillStyleOperation",
     "Context",
     "MAX_NDJSON_LINE_BYTES",
+    "InputDecoder",
     "MouseGuard",
+    "Painter",
+    "SignalGuard",
+    "SessionWriteTimeout",
     "PosixStdinEvents",
     "ScriptedStdinEvents",
     "ChangeEvent",

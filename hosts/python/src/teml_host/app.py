@@ -8,11 +8,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias
 
-from teml_host.paint import paint
+from teml_host.paint import Painter
 from teml_host.screen import PreferredFrame, ScreenBuffer
 from teml_host.session import Session, SessionError
 from teml_host.terminal import (
     MouseGuard,
+    SignalGuard,
     TermGuard,
     TerminalError,
     TerminalEvents,
@@ -29,11 +30,13 @@ from teml_host.types import (
     ErrorEvent,
     ExitCommand,
     ExitEvent,
+    FrameEvent,
     FullFrame,
     PatchFrame,
     RemoveCommand,
     RenderCommand,
     ReplaceCommand,
+    ResizeCommand,
     SubmitEvent,
     ToggleEvent,
 )
@@ -141,7 +144,7 @@ def run(
         on_submit=on_submit,
         on_error=on_error,
     )
-    with Session.spawn(
+    session = Session.spawn(
         document,
         width=spawn_width,
         height=spawn_height,
@@ -149,12 +152,44 @@ def run(
         mode=mode,
         no_color=no_color,
         engine=engine,
-    ) as session, TermGuard.enter(), MouseGuard.enter():
+    )
+    painter = Painter(sys.stdout, height=spawn_height)
+    term: TermGuard | None = None
+    mouse: MouseGuard | None = None
+    events: PosixStdinEvents | None = None
+
+    def restore() -> None:
+        # Each step is independent: one failing (say, a closed stdout) must
+        # not leave raw mode or the engine behind. Idempotent.
+        steps: list[Callable[[], None]] = [painter.finish]
+        if mouse is not None:
+            steps.append(mouse.restore)
+        if term is not None:
+            steps.append(term.restore)
+        if events is not None:
+            steps.append(events.close)
+        steps.append(session.close)
+        for step in steps:
+            try:
+                step()
+            except Exception:  # noqa: BLE001 — best-effort cleanup
+                pass
+
+    signals = SignalGuard.install(restore)
+    try:
+        term = TermGuard.enter()
+        mouse = MouseGuard.enter()
+        painter.start()
         screen, supports_scroll = _start(session)
-        paint(screen)
+        painter.paint(screen)
         events = PosixStdinEvents()
         input_source = TerminalInput(events, size, supports_scroll)
-        return _drive(session, screen, input_source, handlers, do_paint=True)
+        return _drive(
+            session, screen, input_source, handlers, do_paint=True, painter=painter
+        )
+    finally:
+        signals.uninstall()
+        restore()
 
 
 def run_headless(
@@ -198,6 +233,13 @@ def run_headless(
         return _drive(session, screen, input_source, handlers, do_paint=False)
 
 
+def _apply(screen: ScreenBuffer, frame: FrameEvent) -> None:
+    try:
+        screen.apply(frame)
+    except ValueError as exc:
+        raise SessionError(f"invalid frame: {exc}") from exc
+
+
 def _start(session: Session) -> tuple[ScreenBuffer, bool]:
     first = session.next_event()
     if not isinstance(first, (FullFrame, PatchFrame)):
@@ -206,7 +248,7 @@ def _start(session: Session) -> tuple[ScreenBuffer, bool]:
         isinstance(first, FullFrame) and "scroll" in first.capabilities
     )
     screen = ScreenBuffer(PreferredFrame.ANSI)
-    screen.apply(first)
+    _apply(screen, first)
     return screen, supports_scroll
 
 
@@ -217,10 +259,13 @@ def _drive(
     handlers: _Handlers,
     *,
     do_paint: bool,
+    painter: Painter | None = None,
 ) -> Values:
     values: Values = {}
     queued: deque[Command] = deque()
     exit_flag = [False]
+    if do_paint and painter is None:
+        painter = Painter()
 
     while True:
         if queued:
@@ -237,15 +282,20 @@ def _drive(
         if closing:
             _drain_after_exit(session)
             return values
+        if do_paint and painter is not None and isinstance(command, ResizeCommand):
+            painter.resize(command.height if command.height is not None else 1)
 
+        # Every command except exit completes with its frame, or with an
+        # `error` that carries no frame. Nothing else ends the wait — in
+        # particular not an event type this host does not know.
         while True:
             # A transport failure mid-session is a real error, not an ordinary
             # end; only the post-exit drain tolerates a closed pipe.
             event = session.next_event()
             if isinstance(event, (FullFrame, PatchFrame)):
-                screen.apply(event)
-                if do_paint:
-                    paint(screen)
+                _apply(screen, event)
+                if do_paint and painter is not None:
+                    painter.paint(screen, event)
                 break
             if isinstance(event, ChangeEvent):
                 values[event.id] = event.value
@@ -281,9 +331,10 @@ def _drive(
             else:
                 # Forward compatibility: a newer engine may emit an event type
                 # this host does not know. Surface it through the same channel
-                # as engine errors, and complete the command rather than
-                # waiting forever for a frame the engine considers delivered.
-                # This mirrors the Node host's message.
+                # as engine errors (the Node host's message), then keep reading:
+                # the command's frame still follows, and stopping here would
+                # read every later frame one command late. The read deadline
+                # bounds the wait.
                 event_type = getattr(event, "event_type", None) or "unknown"
                 message = f"unrecognized session event '{event_type}'"
                 ctx = Context(values, queued, exit_flag)
@@ -291,7 +342,6 @@ def _drive(
                     handlers.on_error(message, ctx)
                 else:
                     print(message, file=sys.stderr)
-                break
 
 
 def _drain_after_exit(session: Session) -> None:

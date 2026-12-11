@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from teml_host.protocol import PROTOCOL_MAJOR
 from teml_host.types import (
     FrameEvent,
     FullFrame,
@@ -97,15 +98,28 @@ class ScreenBuffer:
 
         viewport = _parse_viewport(frame.viewport, len(rows))
         scroll_regions = _parse_scroll_regions(frame.scroll_regions)
+        if (
+            isinstance(frame, FullFrame)
+            and frame.protocol is not None
+            and frame.protocol.major != PROTOCOL_MAJOR
+        ):
+            raise ValueError(
+                f"engine speaks TeML protocol major {frame.protocol.major}; "
+                f"this host supports major {PROTOCOL_MAJOR}"
+            )
 
         # Commit pass: nothing below can raise.
         self.rows = rows
         self.viewport = viewport
         self.scroll_regions = scroll_regions
         self.focused_id = frame.focused_id
+        # Discovery metadata rides only some full frames; a full frame without
+        # it keeps what an earlier frame advertised (as the Go and Rust hosts do).
         if isinstance(frame, FullFrame):
-            self.protocol = frame.protocol
-            self.capabilities = list(frame.capabilities)
+            if frame.protocol is not None:
+                self.protocol = frame.protocol
+            if frame.protocol is not None or frame.capabilities:
+                self.capabilities = list(frame.capabilities)
         self.last_seq = frame.seq
 
     def _staged_patch_rows(self, frame: PatchFrame) -> list[str]:

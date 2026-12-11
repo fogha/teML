@@ -59,9 +59,29 @@ print(values.get("name", ""))
 
 `run` spawns the engine, holds raw mode for the session, paints every frame, and
 returns the final widget values once a handler calls `ctx.exit()`, the user
-presses Ctrl+C, or the engine ends the session. Terminal state is restored even
-if the loop raises. Terminal dimensions are read for you unless you pass
-`width`/`height`.
+presses Ctrl+C, or the engine ends the session. Terminal dimensions are read for
+you unless you pass `width`/`height`.
+
+Terminal behavior matches the Go, Rust, and Node hosts:
+
+- **Painting.** The session draws on the main screen (no alternate screen) with
+  the cursor hidden. Full frames clear and repaint; patch frames repaint only
+  the rows they change, each placed by cursor position, so no newline is ever
+  written on the bottom row. On exit the cursor is shown again on the line
+  below the content, so the shell prompt does not overwrite it.
+- **Restoration.** Raw mode, mouse reporting, and the cursor are restored on
+  every exit path, including an exception and SIGTERM, SIGHUP, SIGINT, or
+  SIGQUIT. After restoring, the signal is re-raised with the handler that was
+  installed before, so a default disposition exits with the conventional
+  status. SIGKILL cannot be handled.
+- **Input.** Raw bytes decode incrementally: UTF-8 split across reads, standard
+  VT/xterm keys (`ESC [ N ~`, SS3 `ESC O P`…`S`, xterm modifier parameters,
+  CSI-u), and Ctrl+J as Ctrl+Enter. A lone Escape resolves after 25 ms; Escape
+  followed by another key is Escape and then that key. Ctrl+letter bytes with
+  no protocol key are dropped. Only a left-button press clicks; the vertical
+  wheel scrolls.
+- **Unknown events.** An event type this version does not know goes to
+  `on_error` (or stderr) and the loop keeps reading until that command's frame.
 
 Handlers can also mutate the document: `ctx.render()` swaps the whole view, while
 `ctx.replace()`/`ctx.append()`/`ctx.remove()` target one addressable container.
@@ -93,6 +113,20 @@ with Session.spawn("view.html", width=60, height=24, no_color=True) as session:
     screen.apply(frame)
 print(screen.text())
 ```
+
+Transport guarantees:
+
+- `read_timeout` (default 30 s) bounds the wait for each event and
+  `write_timeout` (default 30 s) bounds writing each command, so an engine
+  that stops reading stdin raises `SessionWriteTimeout` instead of blocking.
+  Either timeout closes the session. `None` disables it.
+- `close()` kills the engine and closes both pipes. It is idempotent and does
+  not wait for a pending `send`, which then fails.
+- Commands are written as UTF-8 JSON without ASCII escaping, and the 8 MiB line
+  cap counts those exact bytes. An engine line over 8 MiB, a malformed known
+  event, or a frame from a different protocol major raises `SessionError`.
+- A full frame without discovery metadata keeps the `protocol` and
+  `capabilities` an earlier frame advertised.
 
 ## Protocol 1.2 — live `update`
 
