@@ -65,3 +65,36 @@ test("sanitizeLabel strips controls and flattens a label to one line", () => {
   expect(sanitizeLabel("a\x7fb\u009bc")).toBe("abc");
   expect(sanitizeLabel("👩\u200d💻.md")).toBe("👩\u200d💻.md");
 });
+
+test("sanitizeText strips invisible format characters and stray tag characters", () => {
+  expect(sanitizeText("a\u061cb\ufeffc\u2060d\u2064e")).toBe("abcde");
+  expect(sanitizeText("x\ufff9y\ufffbz")).toBe("xyz");
+  // Tag characters smuggle invisible ASCII ("hi") unless they form a flag.
+  expect(sanitizeText("ok\u{e0068}\u{e0069}")).toBe("ok");
+  expect(sanitizeLabel("\u{e0001}name")).toBe("name");
+});
+
+test("emoji flag tag sequences survive sanitization", () => {
+  const scotland = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+  expect(sanitizeText(`flag ${scotland}`)).toBe(`flag ${scotland}`);
+  expect(sanitizeLabel(scotland)).toBe(scotland);
+});
+
+test("sanitizeHref rejects targets hiding invisible format characters", () => {
+  for (const ch of ["\u061c", "\ufeff", "\u2060", "\ufff9", "\u{e0041}"]) {
+    expect(sanitizeHref(`https://exa${ch}mple.com/`)).toBeNull();
+  }
+});
+
+test("sanitizeHref matches URL schemes case-insensitively", () => {
+  expect(sanitizeHref("HTTPS://example.com/a")).toBe("HTTPS://example.com/a");
+  expect(sanitizeHref("MailTo:someone@example.com")).toBe("MailTo:someone@example.com");
+  expect(sanitizeHref("JavaScript:alert(1)")).toBeNull();
+  expect(sanitizeHref("FILE:///etc/passwd")).toBeNull();
+});
+
+test("sanitizeText keeps ZWJ only when both neighbours are pictographic", () => {
+  expect(sanitizeText("👩\u200dx")).toBe("👩x");
+  expect(sanitizeText("x\u200d👩")).toBe("x👩");
+  expect(sanitizeText("👩\u200d\u200d💻")).toBe("👩💻");
+});
