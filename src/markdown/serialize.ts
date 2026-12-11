@@ -5,14 +5,20 @@ import { inlineText } from "../core/ast.js";
 import type { Diagnostics } from "../core/diagnostics.js";
 import { sanitizeHref, sanitizeText } from "../core/sanitize.js";
 import { isAlertContainer, isShorthandInlineRole } from "../teml/directives.js";
-import { codeFenceLength, serializeCodeSpan, serializeLinkDestination } from "../teml/escape.js";
+import {
+  clampListStart,
+  codeFenceLength,
+  escapeLineStarts,
+  serializeCodeSpan,
+  serializeLinkDestination,
+} from "../teml/escape.js";
 
 function lossy(diags: Diagnostics, message: string): void {
   diags.warnOnce("markdown-lossy-conversion", message);
 }
 
 function escapeMdText(s: string): string {
-  return sanitizeText(s).replace(/([\\`*_{}[\]#+.!|>-])/g, "\\$1");
+  return sanitizeText(s).replace(/([\\`*_{}[\]#+.!|<>&~-])/g, "\\$1");
 }
 
 function serializeMdInline(nodes: Inline[], diags: Diagnostics): string {
@@ -119,7 +125,15 @@ function serializeMdList(
   diags: Diagnostics,
 ): string {
   return b.items
-    .map((item, i) => serializeMdListItem(item, b.ordered, b.start + i, indent, diags))
+    .map((item, i) =>
+      serializeMdListItem(
+        item,
+        b.ordered,
+        clampListStart(b.start, b.items.length) + i,
+        indent,
+        diags,
+      ),
+    )
     .join("\n");
 }
 
@@ -137,7 +151,8 @@ function serializeMdQuote(b: Extract<Block, { type: "quote" }>, diags: Diagnosti
 
 function serializeMdTable(b: Extract<Block, { type: "table" }>, diags: Diagnostics): string {
   const rows = b.rows.map(
-    (r) => "| " + r.cells.map((c) => serializeMdInline(c, diags)).join(" | ") + " |",
+    (r) =>
+      "| " + r.cells.map((c) => serializeMdInline(c, diags).replace(/\n/g, " ")).join(" | ") + " |",
   );
   if (b.rows.length > 0) {
     const cols = b.rows[0].cells.length;
@@ -302,9 +317,9 @@ function serializeEventLeaf(attrs: Record<string, string>, diags: Diagnostics): 
 function serializeMdBlock(b: Block, diags: Diagnostics): string {
   switch (b.type) {
     case "heading":
-      return "#".repeat(b.level) + " " + serializeMdInline(b.children, diags);
+      return "#".repeat(b.level) + " " + serializeMdInline(b.children, diags).replace(/\n/g, " ");
     case "paragraph":
-      return serializeMdInline(b.children, diags);
+      return escapeLineStarts(serializeMdInline(b.children, diags));
     case "thematicBreak":
       return "---";
     case "codeBlock": {

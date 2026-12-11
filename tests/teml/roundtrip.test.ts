@@ -236,3 +236,93 @@ test("serializeTeml: table alignment separators", async () => {
   expect(out).toContain(":---:");
   expect(out).toContain("---:");
 });
+
+// Strings that each exercise one escaping rule: line-start block markers,
+// inline openers, character references, raw HTML, directive syntax, quotes
+// and newlines inside attribute values.
+const TRICKY = [
+  "1. not a list",
+  "2) not a list either",
+  "- dash",
+  "+ plus",
+  "* star",
+  "> not a quote",
+  "# not a heading",
+  "=== setext?",
+  "--- rule?",
+  ":::card",
+  "::break",
+  "a <b>tag</b> here",
+  "AT&T &amp; &copy; &#65;",
+  "~strike~ ~~more~~",
+  "under_score_and *star*",
+  "pipe | pipe",
+  'quote " and \\ backslash',
+  "colon:word and 17:41",
+  "[link](x) ![img](y) [^fn]",
+  "`tick` and ``two``",
+  "{braces} and :status[x]{role=a}",
+  "line one\n1. second line\n- third\n> fourth",
+];
+
+test("tricky strings round-trip in prose, headings, links, cells and attributes", () => {
+  for (const value of TRICKY) {
+    const flat = value.replace(/\n/g, " ");
+    const original = normalize({
+      meta: {},
+      blocks: [
+        { type: "paragraph", children: [{ type: "text", value }] },
+        { type: "heading", level: 2, children: [{ type: "text", value: flat }] },
+        {
+          type: "paragraph",
+          children: [
+            {
+              type: "link",
+              href: "https://example.com/",
+              children: [{ type: "text", value: flat }],
+            },
+          ],
+        },
+        {
+          type: "table",
+          align: [null],
+          rows: [
+            { header: true, cells: [[{ type: "text", value: "h" }]] },
+            { header: false, cells: [[{ type: "text", value: flat }]] },
+          ],
+        },
+        { type: "container", name: "card", attrs: { title: value }, children: [] },
+        { type: "leaf", name: "textarea", attrs: { id: "t", value } },
+        {
+          type: "list",
+          ordered: true,
+          start: 1,
+          items: [{ blocks: [{ type: "paragraph", children: [{ type: "text", value }] }] }],
+        },
+      ],
+    });
+    const serialized = serializeTeml(original);
+    const reparsed = normalize(parseTeml(serialized, new Diagnostics()));
+    expect(reparsed, `${JSON.stringify(value)} ->\n${serialized}`).toEqual(original);
+    // And the serialization is a fixed point.
+    expect(serializeTeml(reparsed)).toBe(serialized);
+  }
+});
+
+test("ordered lists with a zero or negative start serialize as ordered lists", () => {
+  for (const start of [0, -3]) {
+    const original = normalize({
+      meta: {},
+      blocks: [
+        {
+          type: "list",
+          ordered: true,
+          start,
+          items: [{ blocks: [{ type: "paragraph", children: [{ type: "text", value: "x" }] }] }],
+        },
+      ],
+    });
+    const reparsed = normalize(parseTeml(serializeTeml(original)));
+    expect(reparsed.blocks[0]).toMatchObject({ type: "list", ordered: true, start: 0 });
+  }
+});

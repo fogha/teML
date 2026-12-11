@@ -175,3 +175,49 @@ test("plain Markdown with pathologically deep list nesting degrades instead of h
   expect(d.has("pathological-nesting-rejected")).toBe(true);
   expect(doc.blocks).toEqual([{ type: "codeBlock", value: src }]);
 });
+
+test("Markdown frontmatter is stripped and applied as document metadata", () => {
+  const d = new Diagnostics();
+  const doc = parseMarkdown("---\ntitle: Notes\ntheme: mono\n---\n\n# Hello\n", d);
+  expect(doc.meta.title).toBe("Notes");
+  expect(doc.meta.theme).toBe("mono");
+  expect(doc.blocks).toHaveLength(1);
+  expect(doc.blocks[0]).toMatchObject({ type: "heading" });
+  expect(JSON.stringify(doc.blocks)).not.toContain("title:");
+});
+
+test("Markdown: nested link brackets and huge tables fall back to literal text quickly", () => {
+  for (const src of [
+    "[".repeat(20_000) + "x" + "](u)".repeat(20_000),
+    "|a".repeat(8000) + "|\n" + "|-".repeat(8000) + "|\n",
+  ]) {
+    const d = new Diagnostics();
+    const t0 = Date.now();
+    const doc = parseMarkdown(src, d);
+    expect(Date.now() - t0).toBeLessThan(parseGuardBudgetMs(2000));
+    expect(d.has("pathological-brackets-rejected") || d.has("pathological-table-rejected")).toBe(
+      true,
+    );
+    expect(doc.blocks).toEqual([{ type: "codeBlock", value: src }]);
+  }
+});
+
+test("Markdown serializer escapes line starts, raw HTML, references and tildes", () => {
+  for (const value of [
+    "1. not a list",
+    "2) nor this",
+    "> not a quote",
+    "a <b>tag</b>",
+    "AT&T &amp;",
+    "~x~",
+    "one\n- two\n=== three",
+  ]) {
+    const original = normalize({
+      meta: {},
+      blocks: [{ type: "paragraph", children: [{ type: "text", value }] }],
+    });
+    const out = serializeMarkdown(original, new Diagnostics());
+    const reparsed = normalize(parseMarkdown(out, new Diagnostics()));
+    expect(reparsed, `${JSON.stringify(value)} -> ${out}`).toEqual(original);
+  }
+});
