@@ -49,11 +49,28 @@ coordinates. Startup, document replacement, and resize establish a full frame.
 Footer policy, resize debounce, wheel coalescing, and callback ordering remain
 with the host. Sharing lifecycle does not imply shared application policy.
 
+Full frames are painted row by row at absolute positions, never with newlines,
+so a frame that fills the viewport cannot scroll the terminal. Mouse tracking is
+enabled only when the output is a TTY. A resize that returns to the size already
+in flight is still sent, so the terminal is repainted and pointer input resumes.
+
+`onKey` and `onChar` observe input; they do not intercept it. The key or
+character is first handled as its own command, and that command's frame and
+events (`click`, `submit`, `change`) are delivered. Only then does the handler
+run, and anything it does (`render`, `update`, mutations) is queued after the
+key. A handler that re-renders on Enter therefore cannot cause the same Enter to
+activate a widget from the new document. Input is decoded before it reaches the
+session. Terminal replies such as DA reports are dropped. Alt+letter arrives as
+the plain character. Bracketed paste arrives as literal `char` text.
+
 Startup and callback failures reject the Node app promise after best-effort
 cleanup. Returned callback promises are supervised, not awaited or serialized.
 Finished apps ignore late commands and detach binding leases. Application-owned
-timers/tasks still require application cancellation. SIGKILL cannot be handled,
-and a closed output stream cannot receive terminal-restoration bytes.
+timers/tasks still require application cancellation. While the terminal is
+held, the lifecycle also restores it on `process.exit()` and on fatal uncaught
+errors. It uses `uncaughtExceptionMonitor`, so Node's own reporting and non-zero
+exit are unchanged. SIGKILL cannot be handled, and a closed output stream cannot
+receive terminal-restoration bytes.
 
 ## Compilation and private document state
 

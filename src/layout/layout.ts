@@ -67,9 +67,23 @@ function shiftSemanticRows(opts: LayoutOpts, startIndex: number, rowOffset: numb
   }
 }
 
+/**
+ * Every box-drawing, block, and geometric glyph layout uses for decoration
+ * (U+2500–U+25FF, "•", "…") is East Asian Width "Ambiguous". When the terminal
+ * renders those as two cells, layout's one-glyph-per-cell decoration math
+ * (rules, borders, bars, gutters) would produce lines twice the target width,
+ * so decorations degrade to their ASCII forms instead. Applied at both layout
+ * entry points; nested calls see the already-degraded caps and skip the copy.
+ */
+function decorationSafe(opts: LayoutOpts): LayoutOpts {
+  if (!opts.caps.unicode || !opts.caps.ambiguousWide) return opts;
+  return { ...opts, caps: { ...opts.caps, unicode: false } };
+}
+
 // ---- blocks → lines -------------------------------------------------------
 
-export function layoutBlock(b: Block, opts: LayoutOpts, indent = 0): Line[] {
+export function layoutBlock(b: Block, rawOpts: LayoutOpts, indent = 0): Line[] {
+  const opts = decorationSafe(rawOpts);
   const { width, theme, caps, diags } = opts;
   const m = measureOpts(opts);
   switch (b.type) {
@@ -536,6 +550,18 @@ function layoutLeaf(b: Extract<Block, { type: "leaf" }>, opts: LayoutOpts, inden
   }
 }
 
+/**
+ * The footnote appendix exactly as layoutDocument appends it (including the
+ * separating blank line when content precedes it). Exported so incremental
+ * layout (interactive/layout-cache.ts) can rebuild the static suffix without
+ * laying out the whole document a second time. Requires `opts.footnotes`.
+ */
+export function layoutFootnoteSuffix(opts: LayoutOpts, afterContent: boolean): Line[] {
+  const appendix = layoutFootnoteAppendix(decorationSafe(opts));
+  if (appendix.length === 0) return [];
+  return afterContent ? [[], ...appendix] : appendix;
+}
+
 function layoutFootnoteAppendix(opts: LayoutOpts): Line[] {
   const index = opts.footnotes;
   if (!index || index.order.size === 0) return [];
@@ -607,7 +633,7 @@ function layoutBlocks(
 
 export function layoutDocument(docNode: TDoc, opts: LayoutOpts): Line[] {
   const footnotes = buildFootnoteIndex(docNode.blocks, opts.diags);
-  const layoutOpts: LayoutOpts = { ...opts, footnotes };
+  const layoutOpts: LayoutOpts = { ...decorationSafe(opts), footnotes };
   const visible = docNode.blocks.filter((b) => b.type !== "footnoteDefinition");
   const out: Line[] = [];
   let visualRow = 0;
@@ -622,11 +648,7 @@ export function layoutDocument(docNode: TDoc, opts: LayoutOpts): Line[] {
     out.push(...lines);
     visualRow += visualHeight(lines);
   });
-  const appendix = layoutFootnoteAppendix(layoutOpts);
-  if (appendix.length) {
-    if (out.length) out.push([]);
-    out.push(...appendix);
-  }
+  out.push(...layoutFootnoteSuffix(layoutOpts, out.length > 0));
   if (layoutOpts.hits) {
     layoutOpts.hits.splice(
       0,

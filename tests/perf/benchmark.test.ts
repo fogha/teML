@@ -13,6 +13,7 @@ import { diffFrames, type ScreenFrame } from "../../src/render/screen.js";
 import { InteractiveSession } from "../../src/interactive/session.js";
 import type { PatchFrame } from "../../src/interactive/protocol.js";
 import { applyCanvasOperations, createCanvasSurface } from "../../src/layout/canvas.js";
+import { columnWidths } from "../../src/layout/table.js";
 
 const CLI = join(process.cwd(), "dist/cli/main.js");
 const layoutPerfBudgetMs = (() => {
@@ -435,4 +436,74 @@ test(`bounded 10Hz log append stays below ${appendPerfBudgetMs}ms p95 and region
   expect(p95).toBeLessThan(appendPerfBudgetMs);
   expect(maxChangedRows).toBeLessThanOrEqual(12);
   expect(finalTotal).toBeGreaterThan(1_000);
+});
+
+test("typing in a page-wrapping form and canvas batches stay below 5ms p95", () => {
+  // Both used to relay the whole document per command (~20ms at this size):
+  // a form was one cache segment, and a canvas batch dropped the cache.
+  const paragraphs = buildLargeDoc(3_000).blocks;
+  const doc: TDoc = {
+    meta: {},
+    blocks: [
+      { type: "leaf", name: "canvas", attrs: { id: "game", width: "40", height: "20" } },
+      {
+        type: "container",
+        name: "form",
+        attrs: { id: "signup" },
+        children: [
+          { type: "leaf", name: "input", attrs: { id: "query", label: "Q" } },
+          ...paragraphs,
+        ],
+      },
+    ],
+  };
+  const session = new InteractiveSession(doc, {
+    diags: new Diagnostics(),
+    frames: "plain",
+    mode: "patches",
+    layout: {
+      width: 80,
+      height: 24,
+      theme: loadTheme("mono"),
+      caps: { colors: "none", unicode: true, hyperlinks: false, width: 80, ambiguousWide: false },
+    },
+  });
+  session.start();
+
+  const p95Of = (command: (index: number) => Parameters<InteractiveSession["handle"]>[0]) => {
+    const samples: number[] = [];
+    for (let index = 0; index < 60; index++) {
+      const started = performance.now();
+      session.handle(command(index));
+      samples.push(performance.now() - started);
+    }
+    samples.sort((a, b) => a - b);
+    return samples[Math.floor((samples.length - 1) * 0.95)]!;
+  };
+  const typing = p95Of(() => ({ type: "char", char: "a" }));
+  const canvas = p95Of((index) => ({
+    type: "canvas",
+    id: "game",
+    ops: [{ op: "fillRect", x: index % 40, y: 0, width: 1, height: 1 }],
+  }));
+  console.log(`perf: form typing p95=${typing.toFixed(3)}ms, canvas p95=${canvas.toFixed(3)}ms`);
+  expect(session.values().query).toBe("a".repeat(60));
+  expect(typing).toBeLessThan(5);
+  expect(canvas).toBeLessThan(5);
+});
+
+test("shrinking 1000 wide table columns stays below 20ms median", () => {
+  // The previous shrink loop took one cell per pass and re-summed every
+  // column each time: O(excess × columns), about a second for this table.
+  const minW = Array.from({ length: 1000 }, () => 300);
+  const samples: number[] = [];
+  let widths: number[] = [];
+  for (let i = 0; i < 5; i++) {
+    const t0 = performance.now();
+    widths = columnWidths(minW, minW, 20_000);
+    samples.push(performance.now() - t0);
+  }
+  samples.sort((a, b) => a - b);
+  expect(widths.every((w) => w === 20)).toBe(true);
+  expect(samples[2]!).toBeLessThan(20);
 });

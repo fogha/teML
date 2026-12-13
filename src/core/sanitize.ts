@@ -1,9 +1,23 @@
 // core/sanitize.ts — S-1/S-3. Every string entering the AST passes through here.
 // This is the ingestion chokepoint: after this, the pipeline trusts its text.
 
+// Invisible format characters a document could use to disguise text: C0/C1
+// controls, ZWSP, LRM/RLM/ALM and the other bidi embeddings/isolates, the line
+// and paragraph separators, BOM/ZWNBSP, word joiner and invisible math
+// operators (U+2060–2064), and interlinear annotation controls (U+FFF9–FFFB).
+// Tag characters (U+E0000–E007F) are astral and handled by stripTagChars so
+// emoji tag sequences (subdivision flags) survive.
 const STRIP =
-  /[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/g;
+  /[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\u2028\u2029\ufeff\ufff9-\ufffb]/g;
+const TAG_CHARS = /[\u{e0000}-\u{e007f}]/u;
+const TAG_SEQUENCE_OR_TAG = /(\u{1f3f4}[\u{e0020}-\u{e007e}]+\u{e007f})|[\u{e0000}-\u{e007f}]/gu;
 const PICTO = /\p{Extended_Pictographic}/u;
+/** What may sit between an emoji and the ZWJ that joins it to the next one:
+ * presentation selectors (🏳️‍🌈, ❤️‍🔥) and skin-tone modifiers (👩🏽‍💻). */
+function isEmojiTrailer(c: string): boolean {
+  const cp = c.codePointAt(0) ?? 0;
+  return cp === 0xfe0e || cp === 0xfe0f || (cp >= 0x1f3fb && cp <= 0x1f3ff);
+}
 const SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
 const ALLOWED = new Set(["http", "https", "mailto"]);
 
@@ -12,6 +26,12 @@ export type SanitizeOpts = {
   allowFile?: boolean;
   /** Document base for relative resolution (handled in href.ts). */
   base?: string;
+  /**
+   * Ignore a `base` declared by the document itself (frontmatter). The Reader
+   * sets this: it confines navigation to its own fixed root, so a document
+   * must not be able to re-point where its relative links resolve.
+   */
+  ignoreDocumentBase?: boolean;
 };
 
 function isControlCodePoint(cp: number): boolean {
@@ -25,15 +45,32 @@ function isControlCodePoint(cp: number): boolean {
     (cp >= 0x202a && cp <= 0x202e) ||
     cp === 0x2028 ||
     cp === 0x2029 ||
-    (cp >= 0x2066 && cp <= 0x2069)
+    (cp >= 0x2066 && cp <= 0x2069) ||
+    cp === 0x061c ||
+    (cp >= 0x2060 && cp <= 0x2064) ||
+    cp === 0xfeff ||
+    (cp >= 0xfff9 && cp <= 0xfffb) ||
+    (cp >= 0xe0000 && cp <= 0xe007f)
   );
+}
+
+/**
+ * Remove Unicode tag characters (U+E0000–E007F) except inside an emoji tag
+ * sequence: U+1F3F4 followed by tag specs (U+E0020–E007E) and terminated by
+ * CANCEL TAG (U+E007F), as in the England/Scotland/Wales flags. Anywhere else
+ * tags are invisible and can smuggle hidden text.
+ */
+function stripTagChars(s: string): string {
+  if (!TAG_CHARS.test(s)) return s;
+  return s.replace(TAG_SEQUENCE_OR_TAG, (_match, flag: string | undefined) => flag ?? "");
 }
 
 /**
  * Strip control characters, C1 controls, bidi controls and stray zero-width
  * characters. Keeps \n. In prose mode tabs collapse to a space; in code mode
  * tabs expand to 4 spaces. ZWJ survives only between pictographic neighbors
- * (emoji sequences).
+ * (emoji sequences), looking past a presentation selector or skin-tone
+ * modifier on its left.
  */
 export function sanitizeText(s: string, mode: "prose" | "code" = "prose"): string {
   const chars = Array.from(s);
@@ -41,14 +78,16 @@ export function sanitizeText(s: string, mode: "prose" | "code" = "prose"): strin
   for (let i = 0; i < chars.length; i++) {
     const c = chars[i];
     if (c === "\u200d") {
-      const prev = chars[i - 1] ?? "";
+      let p = i - 1;
+      while (p >= 0 && isEmojiTrailer(chars[p]!)) p--;
+      const prev = chars[p] ?? "";
       const next = chars[i + 1] ?? "";
       if (PICTO.test(prev) && PICTO.test(next)) joined += c;
       continue;
     }
     joined += c;
   }
-  let out = joined.replace(STRIP, "");
+  let out = stripTagChars(joined.replace(STRIP, ""));
   out = mode === "code" ? out.replace(/\t/g, "    ") : out.replace(/\t/g, " ");
   return out;
 }
@@ -71,7 +110,7 @@ export function sanitizeLabel(s: string): string {
  * `sanitizeLabel` remain the ingress chokepoints.
  */
 export function stripControlChars(s: string): string {
-  return s.replace(STRIP, "");
+  return stripTagChars(s.replace(STRIP, ""));
 }
 
 /**

@@ -13,3 +13,5 @@ crates/teml-host/target/
 hosts/python/.pytest_cache/
 .host-engine/
 .sea/
+reports/
+.stryker-tmp/

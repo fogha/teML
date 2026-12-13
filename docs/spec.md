@@ -27,6 +27,15 @@ roles:
 | `lang` | string | Language tag (metadata) |
 | `roles` | map | Custom role → style overrides merged into the active theme |
 
+`base` must be absolute: a URL with a scheme or a path starting with `/`. A
+relative `base` would resolve against the host's working directory, which the
+document neither knows nor controls, so it is ignored with
+`frontmatter-base-rejected`. A `--base` given to the CLI always wins, and
+`teml read` ignores document bases entirely (see S-6).
+
+Markdown (`.md`) input accepts the same YAML frontmatter block; it is stripped
+from the body and applied as document metadata exactly as for TeML.
+
 ## Block syntax
 
 Standard Markdown blocks: headings (levels 1–4; deeper levels clamp with warning), paragraphs, lists, blockquotes, fenced code, GFM tables, thematic breaks.
@@ -168,8 +177,12 @@ Radio groups use structure, not comma-separated option strings:
 :::
 ```
 
-Textarea attribute values encode line breaks as `\n`; parsing and
-serialization preserve them as real LF characters in the AST.
+Directive attribute values are decoded as HTML character references
+(`&quot;`, `&amp;`, `&#10;`, …); backslashes are not escapes there. The
+serializer writes `"`, `&` and line breaks in any attribute value as `&quot;`,
+`&amp;` and `&#10;`. Textarea `value` attributes additionally encode line
+breaks as `\n` (and a literal backslash as `\\`); parsing and serialization
+preserve them as real LF characters in the AST.
 
 ### Inline spans
 
@@ -177,23 +190,50 @@ Shorthand roles: `:success[text]`, `:warning[…]`, `:error[…]`, `:info[…]`,
 
 GFM `~~strikethrough~~` maps to the `strike` inline node (SGR 9 in ANSI themes).
 
-`:status[text]{role=warning}` for custom status roles.
+`:status[text]{role="warning"}` for custom status roles.
 
 `:fn{id="ref"}` for footnote references; pair with `:::footnote{id="ref"}` blocks.
 
 ## Escaping
 
-TeML text escapes `\`, `` ` ``, `*`, `_`, `[`, `]`, `:`, `{`, `}` where needed. The serializer (`serializeTeml`) and parser round-trip AST-stable for the supported subset.
+The serializer (`serializeTeml`) backslash-escapes `\`, `` ` ``, `*`, `_`,
+`~`, `[`, `]`, `{`, `}`, `#`, `|`, `<` and `&` in text, and a `:` that could
+start an inline directive. At the start of every line of a paragraph it also
+escapes block markers: `-`, `+`, `>`, `=`, `:` and ordered-list numbers
+(`1.` → `1\.`, `1)` → `1\)`). Table cells receive the same inline escaping on
+a single line (a break becomes a space). Ordered-list numbers are clamped to
+CommonMark's 0–999,999,999. Parse → serialize → parse is AST-stable for the
+supported subset; the Markdown serializer shares the line-start, code-span and
+destination rules.
 
 ## Security (normative)
 
-1. **S-1:** All text is sanitized at ingestion (`sanitizeText`): C0 controls (except `\n`), DEL, C1, bidi controls, stray ZW chars stripped; ZWJ preserved inside emoji sequences; tabs expand in code.
+1. **S-1:** All text is sanitized at ingestion (`sanitizeText`): C0 controls (except `\n`), DEL, C1, bidi controls (including U+061C ARABIC LETTER MARK), stray ZW chars, U+FEFF, the invisible operators U+2060–U+2064, interlinear annotation controls U+FFF9–U+FFFB, and Unicode tag characters U+E0000–U+E007F stripped; ZWJ preserved inside emoji sequences, and tag characters preserved only inside an emoji flag tag sequence (U+1F3F4, tags, U+E007F); tabs expand in code. Link targets containing any of these are rejected. File and directory names shown by `teml read` pass the same label sanitizer.
 2. **S-3:** Link targets pass `processHref`: scheme allowlist `http`, `https`, `mailto`, relative/`#` anchors; `file:` only with `--allow-file-links`; resolved URLs must stay within `--base` when set.
-3. **S-6 (Reader):** `teml read` re-resolves every activated target against the session's fixed document root. Targets outside that root or outside the scheme allowlist are not loaded or opened and emit a visible diagnostic. External `http`, `https`, and `mailto` targets require explicit confirmation.
+3. **S-6 (Reader):** `teml read` re-resolves every activated target against the session's fixed document root. Containment is checked per path segment (`..notes.md` is inside the root; `..` and `../x` are not). Targets outside that root or outside the scheme allowlist are not loaded or opened and emit a visible diagnostic. A document's frontmatter `base` is ignored, so a document cannot redirect its relative links. External `http`, `https`, and `mailto` targets require explicit confirmation; the prompt shows the destination host on its own line, calls out a `user@` prefix as a login name rather than the site, and wraps the full URL, ending it in a visible `…` when it does not fit. Each document's frontmatter `theme` (built-in names only) applies while it is shown, unless `--theme` was given.
 4. Raw HTML nodes in Markdown are dropped with `raw-html-ignored`.
-5. No execution semantics exist in the format.
-6. **Canvas bounds:** width and height are clamped to 256 pixels each, and a canvas command is limited to 10,000 operations. Rectangle coordinates must be finite numbers, dimensions must be non-negative, and drawing is clipped to the surface. Colors use only the strict `#RRGGBB` form. One document allocates at most 1,048,576 total canvas pixels; excess canvases render as placeholders. One command may spend at most 1,048,576 work units, counting clear area, clipped rectangle area, and rectangle-row overhead. Work-budget rejection is atomic.
-7. **Canvas isolation:** canvas operations cannot fetch images or URLs, execute client-side scripts, or emit raw terminal control sequences. HTML canvas mapping uses an attribute allowlist and drops event-handler attributes.
+5. **Resource limits.** Every frontend bounds parse cost and AST size; an input
+   over a pre-scan limit renders as one literal code block with a diagnostic
+   instead of being parsed:
+
+   | Limit | Value | Diagnostic |
+   | --- | --- | --- |
+   | Blockquote/list nesting (TeML, Markdown) | pre-scan estimate | `pathological-nesting-rejected` |
+   | Link/image bracket nesting (TeML, Markdown) | 64 | `pathological-brackets-rejected` |
+   | GFM table row width (TeML, Markdown) | 256 `\|` | `pathological-table-rejected` |
+   | GFM table cells per document (TeML, Markdown) | 5,000 `\|` in table blocks | `pathological-table-rejected` |
+   | HTML element nesting in source | 4,096 | `pathological-nesting-rejected` |
+   | Parser stack exhaustion (any frontend) | — | `parse-overflow-rejected` |
+
+   Within those limits the AST is capped further: subtrees nested deeper than
+   64 levels (HTML mapping, and every AST at normalization) are flattened to
+   their text with `nesting-too-deep`; HTML `colspan` is clamped to 1,000 and
+   `rowspan` to 65,534 (and to the rows that remain); and any table keeps at
+   most 1,000 columns and 100,000 cells, truncating the rest with
+   `table-truncated`.
+6. No execution semantics exist in the format.
+7. **Canvas bounds:** width and height are clamped to 256 pixels each, and a canvas command is limited to 10,000 operations. Rectangle coordinates must be finite numbers, dimensions must be non-negative, and drawing is clipped to the surface. Colors use only the strict `#RRGGBB` form. One document allocates at most 1,048,576 total canvas pixels; excess canvases render as placeholders. One command may spend at most 1,048,576 work units, counting clear area, clipped rectangle area, and rectangle-row overhead. Work-budget rejection is atomic.
+8. **Canvas isolation:** canvas operations cannot fetch images or URLs, execute client-side scripts, or emit raw terminal control sequences. HTML canvas mapping uses an attribute allowlist and drops event-handler attributes.
 
 The DeepSeek chat example applies the same untrusted-input boundary to streamed
 responses. SSE line endings are normalized across fragmented chunks, including
@@ -252,13 +292,20 @@ When mapping HTML without a profile match, elements may declare TeML semantics v
 
 Rules:
 
-1. `data-teml` takes precedence over CSS profile container rules on the same element.
+1. `data-teml` takes precedence over every native and CSS profile mapping of the same element (`<p data-teml="metric">` is a metric, not a paragraph).
 2. Only registry allowlisted `data-*` keys are copied; event handlers (`onclick`, …) and unknown keys are dropped.
 3. Unknown `data-teml` values flatten to child content with an `unknown-directive` warning.
 4. Native `<details>`, `<figure>`, `<progress>`, `<meter>`, `<textarea>`,
    `<input type="radio">`, `<mark>`, `<del>`, `<s>`, `<strike>`, and `<kbd>`
    map to the same AST nodes without requiring `data-teml`. Radios group by
    `name`; `<select>` is not silently converted into a vertical radio group.
+5. `<br>` is a hard line break in prose, as in Markdown; in headings, table
+   cells and definition terms (which are single-line) it becomes a space.
+6. `<pre>` becomes a code block holding the whole element's text, including
+   text outside an inner `<code>`; the language still comes from the inner
+   `<code>` class.
+7. `<ol start>` accepts any integer, including 0 and negatives; a missing or
+   non-numeric value means 1.
 
 ## Interactivity
 

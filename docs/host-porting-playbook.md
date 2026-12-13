@@ -48,8 +48,14 @@ Implement typed structs (or equivalent) mirroring
 | `change` | Input value updated (`id`, `value`)           |
 | `toggle` | Checkbox flipped (`id`, `checked`)            |
 | `click`  | Button activated (`id`, `values` map)         |
-| `error`  | Recoverable protocol/markup error (`message`) |
+| `submit` | Valid form submitted (`form`, `values` map)   |
+| `error`  | Recoverable protocol/markup error (`message`, `frame`) |
 | `exit`   | Session ended                                 |
+
+A command is complete after its `frame`, or after an `error` with
+`frame:false` (absent means `false`). An event type the host does not know is
+**not** a completion: surface it (error handler or stderr) and keep reading
+until the frame under the normal read deadline. See §8.
 
 **Resource limits (enforce on both sides)**
 
@@ -65,9 +71,16 @@ Implement typed structs (or equivalent) mirroring
 | Max normalized document | 10 000 blocks |
 | Max append target       | 2 000 direct children |
 
-Oversized NDJSON lines: emit one error, discard through the next newline, keep
-the session alive. Enforce the same cap on **both read and send** — reject
-oversized outbound commands before writing them to stdin.
+The engine answers an oversized command line with one error, discards it
+through the next newline, and keeps the session alive. A host reading an
+oversized **event** line from the engine treats it as a fatal session error
+(the shared splitter contract still reports the overflow and resynchronizes;
+the session layer decides it is fatal). Enforce the same cap on **send** —
+reject oversized outbound commands before writing them to stdin, counting the
+UTF-8 bytes of the line exactly as it is written: no HTML escaping (Go: an
+encoder with `SetEscapeHTML(false)`) and non-ASCII as raw UTF-8, not `\uXXXX`
+escapes (Python: `ensure_ascii=False`). A line of exactly 8 MiB is accepted in
+both directions.
 
 **Protocol 1.2 — live `update`:** when the engine advertises the `update`
 capability, hosts may send targeted prop changes to updatable widgets (e.g.
@@ -101,6 +114,10 @@ Standard resolution order:
 `node <script>`. Native executables — including Node SEA single-binary
 artifacts described in [Architecture](architecture.md#engine-discovery-and-distribution) — execute
 directly (`<binary> run …`). Do not wrap a native `teml` binary with `node`.
+
+An explicit option or `TEML_CLI` that names a missing path is an error, never
+a reason to fall through to a later step. A `PATH` candidate must be a regular
+file and, on Unix, executable.
 
 Record diagnostics: resolved program, arguments, absolute path, discovery
 source, and `--version` output when available. **Do not silently skip** when no
@@ -140,6 +157,11 @@ Session surface (names vary by language):
 | `NextFrame` | Skip semantic events until `frame`; treat `error` as fatal, `exit` as premature end |
 | `Close`     | Close stdin, terminate child, release pipes                                         |
 
+`Close` must work while another thread is blocked in `Send` on a full stdin
+pipe (a stuck engine): it must not wait for a lock the writer holds, and killing
+the child first is what unblocks that write. Hosts also bound each write with a
+deadline (by default the read deadline) where the platform allows it.
+
 ## 3. Frame reconstruction (`ScreenBuffer`)
 
 Maintain:
@@ -177,7 +199,10 @@ Maintain:
 - `height >= 1`
 - `offset <= total - height`
 
-Copy `focusedId`, `protocol`, and `capabilities` from every frame.
+Copy `focusedId` from every frame. Copy `protocol` and `capabilities` from
+every frame that carries them; a frame without metadata keeps the previous
+values. If `protocol.major` differs from the major the host supports (1), fail
+with a clear, fatal error; an engine that never sends metadata is major 1.
 
 ## 4. NDJSON codec
 
@@ -216,16 +241,26 @@ On startup (host process, not the engine child):
 
 1. Verify stdin/stdout are TTYs if the app is interactive.
 2. Save terminal state; enter **raw mode** on stdin.
-3. Optionally enable mouse tracking on stdout (xterm SGR: `?\1000h`, `?\1002h`, `?\1006h`).
-4. Hide cursor if desired; clear screen before first paint.
+3. Optionally enable mouse tracking on stdout: `ESC [ ? 1000 h` (button
+   press/release) plus `ESC [ ? 1006 h` (SGR coordinates). Do not enable
+   `?1002h`/`?1003h`; motion reports would need filtering anyway.
+4. Hide the cursor (`ESC [ ? 25 l`) and clear the screen before the first paint.
+5. Install SIGTERM and SIGHUP handlers (and SIGINT/SIGQUIT, which raw mode
+   suppresses from the keyboard but `kill` can still deliver) that restore the
+   terminal, close the engine, restore the default disposition, and re-raise
+   the signal so the process exits with the conventional status.
 
 On **every** exit path (normal, error, signal, panic):
 
 1. Disable mouse capture.
-2. Restore terminal attributes and canonical mode.
-3. Show cursor; leave shell usable.
+2. Move the cursor below the painted content (see §6).
+3. Show the cursor.
+4. Restore terminal attributes and canonical mode.
 
-Use a scope guard / `defer` / `finally` so cleanup runs even on panic.
+Use a scope guard / `defer` / `finally` so cleanup runs even on panic, and make
+it idempotent because a signal can race normal shutdown. Rust also installs a
+panic hook that restores the terminal: with `panic = "abort"` destructors never
+run, but the hook still does.
 
 ## 6. Painting (ONLCR)
 
@@ -233,11 +268,21 @@ Raw mode disables ONLCR on many platforms: a bare `\n` advances the cursor
 down **without** returning to column 0, producing a staircase. Before writing
 frame text to stdout, expand `\n` → `\r\n` (or write row-by-row with `\r\n`).
 
-Typical repaint sequence:
+The shipped hosts paint on the main screen (no alternate buffer, matching
+the Node `runInteractiveApp` host) and address rows by cursor position, so
+they never write `\n` at all:
 
-1. Clear screen (`ESC [ 2 J`) and move cursor home (`ESC [ H`).
-2. Write ONLCR-safe frame text.
-3. Flush stdout.
+1. **Full frame** (startup, resize, resynchronization): `ESC [ H ESC [ 2 J`,
+   then for each row `i` write `ESC [ {i+1} ; 1 H` followed by the row.
+2. **Patch frame**: for each patched row `r`, write `ESC [ {r+1} ; 1 H ESC [ 2 K`
+   followed by the new row. If the frame has fewer rows than were painted
+   before, erase the tail with `ESC [ {rows+1} ; 1 H ESC [ J`. Never clear the
+   whole screen for a patch: that flickers and rewrites the screen per key.
+3. Skip rows at or beyond the terminal height. Never emit a newline on the
+   bottom row; it scrolls the screen and invalidates every row coordinate.
+4. Flush stdout.
+5. **On exit**, if `n > 0` rows were painted, write `ESC [ {n} ; 1 H \r\n` so
+   the shell prompt starts on the line below the content, then show the cursor.
 
 ## 7. Input mapping
 
@@ -245,20 +290,41 @@ Translate terminal bytes into `Command` values. Minimum coverage:
 
 | Input                                 | Command                                                            |
 | ------------------------------------- | ------------------------------------------------------------------ |
-| Printable (no Ctrl/Alt)               | `char`                                                             |
-| Tab / Shift+Tab                       | `key`: `tab` / `shiftTab`                                          |
-| Enter / Backspace / Escape            | `key`                                                              |
-| Arrow, Home, End, Delete, PageUp/Down | `key`                                                              |
+| Printable (no Ctrl/Alt)               | `char`, decoded as UTF-8 across read boundaries                    |
+| `0x09` / `ESC [ Z`                    | `key`: `tab` / `shiftTab`                                          |
+| `0x0D`                                | `key` `enter`                                                      |
+| `0x0A` (Ctrl+J; Ctrl+Enter on many terminals) | `key` `enter` + `modifiers.ctrl`                           |
+| `0x08` / `0x7F`                       | `key` `backspace`                                                  |
+| Other C0 control bytes                | dropped: key names are a fixed list, so Ctrl+letter has no encoding |
+| Arrow, Home, End, Delete, PageUp/Down | `key` (CSI, SS3, and `~` forms below)                              |
 | F1–F12                                | `key`: `f1`…`f12`                                                  |
-| Enter + Ctrl                          | `key` `enter` + `modifiers.ctrl`                                   |
 | Ctrl+C                                | `exit` (raw mode suppresses SIGINT)                                |
 | Terminal resize                       | `resize` with positive `width`/`height`                            |
-| Mouse click                           | `pointer` with **0-indexed** row/col                               |
+| Mouse left-button press               | `pointer` with **0-indexed** row/col                               |
 | Mouse wheel                           | `scroll` when engine advertises `scroll`; else `pageUp`/`pageDown` |
+
+Escape sequences, matching the Node decoder (`src/terminal/client/input.ts`):
+
+- **Escape timeout.** Buffer a partial sequence (`ESC`, `ESC [`, `ESC O`, an
+  unterminated CSI) for about 25 ms. If nothing completes it, emit `escape`
+  and discard the partial bytes. Never block on the next key to finish a lone
+  `ESC`, and never busy-poll while waiting.
+- **`ESC` + other character** is `escape` followed by that character.
+- **CSI** `ESC [ params final`: `A`/`B`/`C`/`D` arrows, `H` home, `F` end,
+  `Z` shiftTab. The `~` final uses the standard table: 1 or 7 home, 4 or 8
+  end, 3 delete, 5 pageUp, 6 pageDown, 11–15 f1–f5, 17–21 f6–f10, 23–24
+  f11–f12 (2, Insert, has no engine key). A trailing xterm modifier parameter
+  `p` in 2–8 sets `mask = p - 1`: 1 shift, 2 alt, 4 ctrl. Unknown complete
+  sequences are swallowed, not typed.
+- **SS3** `ESC O x`: `P`/`Q`/`R`/`S` f1–f4, `A`–`D` arrows, `H` home, `F` end.
+- **SGR mouse** `ESC [ < b ; col ; row M|m`: act only on `M` (press). Wheel is
+  `b & 64` (low bits 0 up, 1 down). Send `pointer` only for a left press:
+  `b` with modifier bits 4/8/16 masked off equals 0. Right and middle
+  buttons, releases, and motion reports (bit 32) are ignored.
 
 **Mouse indexing:** xterm SGR reports **1-based** row/col in the escape sequence. Subtract 1 before sending `pointer`. Some libraries already emit 0-based coordinates — do not double-adjust.
 
-Coalesce resize storms: debounce (~50 ms), emit one `resize` for the final size, stash non-resize events for the next read.
+Coalesce resize storms: debounce (~50 ms), emit one `resize` for the final size, skip unchanged sizes, stash non-resize events for the next read. Unix hosts listen for `SIGWINCH`; where no such signal exists, poll the size.
 
 ## 8. Event loop contract
 
@@ -270,7 +336,14 @@ For each user input:
 4. On `click` with app logic, optionally `Send(render…)` or `Send(exit)`
 
 Every command except `exit` yields zero or more semantic events followed by
-exactly one `frame`. `exit` yields a bare `exit` event.
+exactly one `frame`. `exit` yields a bare `exit` event. The only event that
+completes a command without a frame is an `error` with `frame:false`.
+
+An event type the host does not recognize is forward-compatible semantic
+output from a newer engine minor. Surface it — the error handler, or stderr
+when none is installed — and keep reading until the frame. Never treat it as
+the command's completion: the frame would stay unread and every later command
+would consume its predecessor's frame.
 
 ### Handler driver (the surface most apps should use)
 

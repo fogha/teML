@@ -25,5 +25,5 @@ test("htmlToDoc: deeply nested markup degrades instead of overflowing", () => {
   const diags = new Diagnostics();
   const converted = htmlToDoc(source, diags);
   expect(converted.blocks).toEqual([{ type: "codeBlock", value: source }]);
-  expect(diags.has("parse-overflow-rejected")).toBe(true);
+  expect(diags.has("pathological-nesting-rejected")).toBe(true);
 });

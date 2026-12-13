@@ -175,3 +175,41 @@ test("a malformed command does not consume the following edit", async () => {
   expect(events.map((event) => event.type)).toEqual(["frame", "error", "change", "frame", "exit"]);
   expect(events[2]).toMatchObject({ id: "name", value: "x" });
 });
+
+async function runLines(source: string, stdinText: string): Promise<Record<string, unknown>[]> {
+  const stdout = new SlowOutput();
+  const status = await runInteractive(
+    normalize(parseTeml(source)),
+    {
+      diags: new Diagnostics(),
+      layout: { width: 40, theme: loadTheme("mono"), caps },
+      frames: "plain",
+    },
+    Readable.from([stdinText]),
+    stdout,
+  );
+  expect(status).toBe(0);
+  return stdout
+    .text()
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+test("closing stdin without exit ends the session with an exit event", async () => {
+  const events = await runLines('::input{id="name"}', '{"type":"char","char":"x"}\n');
+  expect(events.map((event) => event.type)).toEqual(["frame", "change", "frame", "exit"]);
+});
+
+test("an update with empty props is an error followed by an unchanged frame", async () => {
+  const events = await runLines(
+    '::metric{id="cpu" value="1%"}',
+    '{"type":"update","id":"cpu","props":{}}\n{"type":"exit"}\n',
+  );
+  expect(events.map((event) => event.type)).toEqual(["frame", "error", "frame", "exit"]);
+  expect(events[1]).toEqual({
+    type: "error",
+    message: 'update command needs at least one prop in "props"',
+    frame: true,
+  });
+});

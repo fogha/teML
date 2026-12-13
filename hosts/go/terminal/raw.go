@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"golang.org/x/term"
 
@@ -16,9 +15,8 @@ import (
 // Mouse clicks are delivered when the host enables xterm SGR mouse reporting
 // before entering raw mode. Write EnableMouse to stdout after MakeRaw and call
 // DisableMouse during Close. golang.org/x/term does not decode mouse events;
-// hosts must parse the ANSI sequences themselves or use a higher-level TUI
-// library on top of the passthrough bytes. On Windows, console mouse support
-// varies by terminal emulator — test on your target platform matrix.
+// Reader parses the SGR sequences. On Windows, console mouse support varies by
+// terminal emulator — test on your target platform matrix.
 type RawTerminal struct {
 	fd       int
 	oldState *term.State
@@ -42,22 +40,25 @@ func EnterRaw() (*RawTerminal, error) {
 	return &RawTerminal{fd: fd, oldState: oldState}, nil
 }
 
-// Close restores the terminal and disables mouse capture.
+// Close disables mouse capture, shows the cursor, and restores the terminal
+// mode. It is idempotent.
 func (t *RawTerminal) Close() error {
 	if t.oldState == nil {
 		return nil
 	}
-	_, _ = io.WriteString(os.Stdout, DisableMouse)
+	_, _ = io.WriteString(os.Stdout, DisableMouse+ShowCursor)
 	err := term.Restore(t.fd, t.oldState)
 	t.oldState = nil
 	return err
 }
 
-// EnableMouse is the xterm SGR mouse tracking sequence written to stdout.
-const EnableMouse = "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+// EnableMouse enables xterm click reporting (1000) in SGR encoding (1006).
+// Button-motion tracking (1002) is deliberately not enabled: drags are not
+// commands, so there is no reason to receive them.
+const EnableMouse = "\x1b[?1000h\x1b[?1006h"
 
 // DisableMouse turns off mouse reporting.
-const DisableMouse = "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
+const DisableMouse = "\x1b[?1006l\x1b[?1000l"
 
 // EnableMouseCapture writes the mouse-enable sequence to stdout.
 func EnableMouseCapture(w io.Writer) error {
@@ -65,19 +66,11 @@ func EnableMouseCapture(w io.Writer) error {
 	return err
 }
 
-// Paint clears the screen and writes buffer text with ONLCR-safe newlines.
-//
-// Raw mode disables ONLCR on many platforms, so a bare '\n' no longer returns
-// the cursor to column 0. Expand newlines to "\r\n" or frames staircase.
+// Paint clears the screen and paints every buffer row with absolute cursor
+// moves (no newlines, so the bottom row never scrolls). It is a one-shot full
+// repaint; use Painter to repaint only the rows a patch frame changed.
 func Paint(w io.Writer, buffer *screen.Buffer) error {
-	if _, err := io.WriteString(w, "\x1b[2J\x1b[H"); err != nil {
-		return err
-	}
-	text := strings.ReplaceAll(buffer.Text(), "\n", "\r\n")
-	if _, err := io.WriteString(w, text); err != nil {
-		return err
-	}
-	return nil
+	return NewPainter(w, 0).Full(buffer.Rows())
 }
 
 // Size returns the terminal dimensions in columns and rows.

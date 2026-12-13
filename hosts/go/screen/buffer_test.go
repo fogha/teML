@@ -1,6 +1,7 @@
 package screen
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -38,6 +39,30 @@ func TestReconstructsGrowthChangeAndTruncation(t *testing.T) {
 	}
 	if got := screen.Text(); got != "one" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestRejectsDifferentProtocolMajorAsFatal(t *testing.T) {
+	screen := NewBuffer(PreferredPlain)
+	err := screen.Apply(protocol.SessionEvent{
+		Type: "frame", Seq: 1, Plain: strPtr("future"),
+		Protocol: &protocol.ProtocolVersion{Major: 2, Minor: 0},
+	})
+	if !errors.Is(err, ErrUnsupportedProtocol) {
+		t.Fatalf("err = %v, want ErrUnsupportedProtocol", err)
+	}
+	if !strings.Contains(err.Error(), "protocol 2.0") || !strings.Contains(err.Error(), "supports protocol 1.x") {
+		t.Fatalf("message should name both majors: %v", err)
+	}
+	if screen.LastSeq() != 0 || screen.Text() != "" {
+		t.Fatal("rejected frame changed the buffer")
+	}
+
+	if err := screen.Apply(protocol.SessionEvent{
+		Type: "frame", Seq: 1, Plain: strPtr("ok"),
+		Protocol: &protocol.ProtocolVersion{Major: 1, Minor: 9},
+	}); err != nil {
+		t.Fatalf("a newer minor of the same major must be accepted: %v", err)
 	}
 }
 

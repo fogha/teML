@@ -12,9 +12,11 @@ type SeaModule = {
   getAsset: (key: string, encoding?: string) => string | ArrayBuffer;
 };
 
-const require = createRequire(
-  typeof __filename !== "undefined" ? __filename : fileURLToPath(import.meta.url),
-);
+// import.meta.url is correct in both builds: ESM provides it natively and the
+// CJS SEA bundle defines it from the bundle's own __filename (scripts/sea/bundle.mjs).
+// Probing a bare `__filename` instead would pick up unrelated globals such as
+// the "[eval]" that `node -e` installs, and createRequire rejects that.
+const require = createRequire(fileURLToPath(import.meta.url));
 
 let seaModule: SeaModule | null | undefined;
 

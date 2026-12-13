@@ -52,21 +52,30 @@ test("slow rendering leaves one resize in flight and retains only the latest pen
   expect(sent).toHaveLength(2);
 });
 
-test("returning to the in-flight size cancels a newer pending resize", () => {
+test("returning to the in-flight size supersedes a newer pending resize with a repaint", () => {
   vi.useFakeTimers();
   const sent: ResizeDimensions[] = [];
   const scheduler = new LatestResizeScheduler((dimensions) => sent.push(dimensions));
 
-  scheduler.request({ width: 80, height: 24 });
-  scheduler.request({ width: 100, height: 30 });
-  scheduler.request({ width: 80, height: 24 });
+  expect(scheduler.request({ width: 80, height: 24 })).toBe(true);
+  expect(scheduler.request({ width: 100, height: 30 })).toBe(true);
+  // The terminal may already have reflowed at 100x30, so the bounce back is
+  // still sent: it repaints and confirms the geometry instead of being lost.
+  expect(scheduler.request({ width: 80, height: 24 })).toBe(true);
+  expect(scheduler.hasPending).toBe(true);
   scheduler.complete();
   vi.runAllTimers();
-  expect(sent).toEqual([{ width: 80, height: 24 }]);
+  expect(sent).toEqual([
+    { width: 80, height: 24 },
+    { width: 80, height: 24 },
+  ]);
+  scheduler.complete();
+  expect(scheduler.hasPending).toBe(false);
 
-  scheduler.request({ width: 80, height: 24 });
+  // A settled, unchanged size is still coalesced away.
+  expect(scheduler.request({ width: 80, height: 24 })).toBe(false);
   vi.runAllTimers();
-  expect(sent).toHaveLength(1);
+  expect(sent).toHaveLength(2);
 });
 
 test("stop cancels a trailing resize", () => {

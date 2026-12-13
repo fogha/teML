@@ -2,9 +2,13 @@
 
 import { stringify as yamlStringify } from "yaml";
 import type { Align, Block, Inline, ListItem, Meta, RoleStyle, TDoc } from "../core/index.js";
+import { inlineText } from "../core/ast.js";
 import { isShorthandInlineRole } from "./directives.js";
 import {
+  clampListStart,
   codeFenceLength,
+  escapeAttrValue,
+  escapeLineStarts,
   escapeTemlText,
   serializeCodeSpan,
   serializeLinkDestination,
@@ -30,11 +34,16 @@ function serializeInline(nodes: Inline[], ctx: "prose" | "link" | "tableCell" = 
         out += `~~${serializeInline(n.children, ctx)}~~`;
         break;
       case "code":
-        out += serializeCodeSpan(n.value);
+        // GFM splits table rows on `|` before parsing code spans, so a pipe in
+        // cell code must be escaped there as well.
+        out +=
+          ctx === "tableCell"
+            ? serializeCodeSpan(n.value).replace(/\|/g, "\\|")
+            : serializeCodeSpan(n.value);
         break;
       case "link": {
         const href = serializeLinkDestination(n.href).replace(/#/g, "\\#");
-        out += `[${serializeInline(n.children, "link")}](${href})`;
+        out += `[${serializeInline(n.children, ctx === "tableCell" ? ctx : "link")}](${href})`;
         break;
       }
       case "span": {
@@ -42,12 +51,12 @@ function serializeInline(nodes: Inline[], ctx: "prose" | "link" | "tableCell" = 
         if (isShorthandInlineRole(n.role)) {
           out += `:${n.role}[${children}]`;
         } else {
-          out += `:status[${children}]{role=${escapeTemlText(n.role, "attr")}}`;
+          out += `:status[${children}]{role="${escapeAttrValue(n.role)}"}`;
         }
         break;
       }
       case "footnoteRef":
-        out += `:fn{id="${escapeTemlText(n.id, "attr")}"}`;
+        out += `:fn{id="${escapeAttrValue(n.id)}"}`;
         break;
     }
   }
@@ -61,14 +70,14 @@ function attrStr(attrs: Record<string, string>, multilineValue = false): string 
     "{" +
     entries
       .map(([k, v]) => {
-        const escaped =
+        // A textarea value keeps its documented `\n` / `\\` encoding (decoded
+        // by the TeML frontend); every value is then written with character
+        // references, which is what the directive attribute parser decodes.
+        const encoded =
           multilineValue && k === "value"
-            ? v
-                .replace(/\\/g, "\\\\")
-                .replace(/\r\n?|\n/g, "\\n")
-                .replace(/"/g, '\\"')
-            : escapeTemlText(v, "attr");
-        return `${k}="${escaped}"`;
+            ? v.replace(/\\/g, "\\\\").replace(/\r\n?|\n/g, "\\n")
+            : v;
+        return `${k}="${escapeAttrValue(encoded)}"`;
       })
       .join(" ") +
     "}"
@@ -111,7 +120,11 @@ function serializeListItem(
   for (let i = 0; i < item.blocks.length; i++) {
     const b = item.blocks[i]!;
     if (b.type === "list") {
-      lines.push(serializeList(b, contentIndent));
+      const nested = serializeList(b, contentIndent);
+      // A nested list that opens the item shares the marker's line
+      // ("- - a"); on its own line it would lose the item's marker and
+      // reparse as a sibling of the outer list.
+      lines.push(lines.length === 0 ? pad + marker + nested.slice(contentIndent) : nested);
       continue;
     }
     const body = serializeBlock(b);
@@ -122,12 +135,16 @@ function serializeListItem(
       lines.push(bodyLines.map((l) => contPad + l).join("\n"));
     }
   }
+  // An empty item still needs its marker, or it vanishes from the list.
+  if (lines.length === 0) return pad + marker.trimEnd();
   return lines.join("\n");
 }
 
 function serializeList(b: Extract<Block, { type: "list" }>, indent = 0): string {
   return b.items
-    .map((item, i) => serializeListItem(item, b.ordered, b.start + i, indent))
+    .map((item, i) =>
+      serializeListItem(item, b.ordered, clampListStart(b.start, b.items.length) + i, indent),
+    )
     .join("\n");
 }
 
@@ -158,24 +175,26 @@ function serializeTable(b: Extract<Block, { type: "table" }>): string {
 function serializeDefinitionList(b: Extract<Block, { type: "definitionList" }>): string {
   return b.items
     .map((item) => {
-      const term = serializeInline(item.term);
+      // A definition term is an attribute holding plain text, not markup.
+      const term = inlineText(item.term);
       const body = item.definitions.map((def) => def.map(serializeBlock).join("\n\n")).join("\n\n");
-      return `:::definition{term="${escapeTemlText(term, "attr")}"}\n${body}\n:::`;
+      return `:::definition{term="${escapeAttrValue(term)}"}\n${body}\n:::`;
     })
     .join("\n\n");
 }
 
 function serializeFootnoteDefinition(b: Extract<Block, { type: "footnoteDefinition" }>): string {
   const body = b.children.map(serializeBlock).join("\n\n");
-  return `:::footnote{id="${escapeTemlText(b.id, "attr")}"}\n${body}\n:::`;
+  return `:::footnote{id="${escapeAttrValue(b.id)}"}\n${body}\n:::`;
 }
 
 function serializeBlock(b: Block): string {
   switch (b.type) {
     case "heading":
-      return "#".repeat(b.level) + " " + serializeInline(b.children);
+      // An ATX heading is one line; a break inside it cannot survive.
+      return "#".repeat(b.level) + " " + serializeInline(b.children).replace(/\n/g, " ");
     case "paragraph":
-      return serializeInline(b.children);
+      return escapeLineStarts(serializeInline(b.children));
     case "thematicBreak":
       return "---";
     case "codeBlock": {
@@ -230,7 +249,11 @@ export function serializeTeml(docNode: TDoc): string {
   const parts: string[] = [];
   const fm = serializeFrontmatter(docNode.meta);
   if (fm) parts.push(fm);
-  for (const b of docNode.blocks) parts.push(serializeBlock(b));
+  for (const b of docNode.blocks) {
+    // A leading "---" would open YAML frontmatter on reparse and swallow
+    // everything up to the next rule; "***" is the same thematic break.
+    parts.push(parts.length === 0 && b.type === "thematicBreak" ? "***" : serializeBlock(b));
+  }
   return parts.join("\n\n") + "\n";
 }
 

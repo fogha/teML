@@ -242,3 +242,51 @@ test("layoutTable: a row with more cells than the header pads the header", () =>
   ]);
   expect(() => layoutDocument(d, opts(40))).not.toThrow();
 });
+
+// The water-fill shrink must match the original one-cell-at-a-time loop:
+// take one cell from the widest column (lowest index on ties) until it fits.
+function referenceShrink(minW: number[], available: number, floor: number): number[] {
+  const widths = minW.map((w) => Math.max(1, w));
+  let total = widths.reduce((a, x) => a + x, 0);
+  while (total > available) {
+    let widest = 0;
+    for (let i = 1; i < widths.length; i++) if (widths[i]! > widths[widest]!) widest = i;
+    if (widths[widest]! <= floor) break;
+    widths[widest]!--;
+    total--;
+  }
+  return widths;
+}
+
+test("columnWidths: shrinking matches the step-by-step reference", () => {
+  let seed = 7;
+  const rnd = (n: number) => {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    return seed % n;
+  };
+  for (let trial = 0; trial < 300; trial++) {
+    const n = 1 + rnd(8);
+    const minW = Array.from({ length: n }, () => 1 + rnd(30));
+    const maxW = minW.map((w) => w + rnd(10));
+    const sumMin = minW.reduce((a, x) => a + x, 0);
+    const available = 1 + rnd(Math.max(1, sumMin - 1));
+    expect(columnWidths(minW, maxW, available)).toEqual(
+      referenceShrink(minW, available, COLUMN_FLOOR),
+    );
+  }
+});
+
+test("layoutTable: a thousand-column table stays within the terminal width", () => {
+  const cols = 1000;
+  const block = {
+    type: "table" as const,
+    align: [] as const,
+    rows: Array.from({ length: 3 }, (_, r) => ({
+      header: r === 0,
+      cells: Array.from({ length: cols }, (_, c) => [text("x".repeat(30) + String(c))]),
+    })),
+  };
+  const lines = layoutTable(block, opts(80), 0);
+  expect(lines.length).toBeGreaterThan(0);
+  for (const line of lines) expect(lineWidth(line)).toBeLessThanOrEqual(80);
+});

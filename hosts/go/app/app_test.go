@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/fogha/teml/hosts/go/app"
@@ -189,26 +190,37 @@ func TestEngineErrorCompletesTheCommandInsteadOfBlocking(t *testing.T) {
 	}
 }
 
-// An engine newer than this host may answer a command with an event type the
-// host does not know and no frame. The loop must surface the event and
-// complete the command; waiting for a frame would hang forever.
-func TestUnknownEventCompletesTheCommandAndSurfaces(t *testing.T) {
+// An engine newer than this host may emit an event type the host does not
+// know before the command's frame. The loop must surface the event and keep
+// reading through that frame (frame alignment is asserted in the internal
+// TestUnknownEventDoesNotShiftFramesByOneCommand).
+func TestUnknownEventIsSurfacedOncePerCommand(t *testing.T) {
 	var errors []string
 
 	values, err := app.RunHeadless(fakeEngineOptions(t, "unknown-event"), app.Handlers{
 		OnError: func(message string, ctx *app.Context) {
 			errors = append(errors, message)
-			ctx.Exit()
+			if len(errors) == 2 {
+				ctx.Exit()
+			}
 		},
-	}, app.TypingCommands("x"), 60, 20)
+	}, app.TypingCommands("xyz"), 60, 20)
 	if err != nil {
 		t.Fatalf("fake engine session: %v", err)
 	}
-	if len(errors) != 1 || errors[0] != "unrecognized session event 'future-thing'" {
-		t.Fatalf("errors = %v, want the surfaced unknown event type", errors)
+	want := "unrecognized session event 'future-thing'"
+	if len(errors) != 2 || errors[0] != want || errors[1] != want {
+		t.Fatalf("errors = %v, want the surfaced unknown event type once per command", errors)
 	}
 	if len(values) != 0 {
 		t.Fatalf("values = %v", values)
+	}
+}
+
+func TestDifferentProtocolMajorIsFatal(t *testing.T) {
+	_, err := app.RunHeadless(fakeEngineOptions(t, "future-major"), app.Handlers{}, app.TypingCommands("x"), 60, 20)
+	if err == nil || !strings.Contains(err.Error(), "protocol 2.4") {
+		t.Fatalf("err = %v, want a fatal protocol-major error", err)
 	}
 }
 

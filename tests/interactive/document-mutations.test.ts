@@ -486,3 +486,102 @@ test("growing content above a visible focused field keeps it visible without ste
   expect(scrolled).toMatchObject({ viewport: { offset: 0 } });
   expect(session.values().message).toBe("Draft");
 });
+
+test("a mutation after Escape neither steals focus nor scrolls back to the first field", () => {
+  const body = Array.from({ length: 12 }, (_, index) => `Body ${index}`).join("\n\n");
+  const session = sessionFor(
+    ['::input{id="name" label="Name"}', "", ':::card{id="body"}', body, ":::"].join("\n"),
+    { mode: "patches", layout: { ...sessionOptions().layout, height: 4 } },
+  );
+  expect(fullFrame(session.start()).focusedId).toBe("name");
+  expect(patchFrame(session.handle({ type: "key", key: "escape" })).focusedId).toBeNull();
+  expect(patchFrame(session.handle({ type: "scroll", rows: 10 })).viewport?.offset).toBe(10);
+
+  const appended = patchFrame(session.handle({ type: "append", target: "body", markup: "Later" }));
+  expect(appended.focusedId).toBeNull();
+  expect(appended.viewport?.offset).toBe(10);
+  // A full render is a new document and still starts focused.
+  const rendered = session
+    .handle({ type: "render", markup: '::input{id="other" label="Other"}' })
+    .find((event) => event.type === "frame");
+  expect(rendered).toMatchObject({ focusedId: "other" });
+});
+
+test("a duplicate id inserted earlier never displaces the live widget, and revives on removal", () => {
+  const session = sessionFor(
+    [
+      ':::card{id="top"}',
+      "Top",
+      ":::",
+      "",
+      ':::card{id="bottom"}',
+      '::input{id="q" label="Query"}',
+      ":::",
+    ].join("\n"),
+  );
+  session.start();
+  session.handle({ type: "char", char: "abc" });
+  const appended = fullFrame(
+    session.handle({ type: "append", target: "top", markup: '::input{id="q" value="intruder"}' }),
+  );
+  // The original keeps its id, value, and focus; the earlier duplicate is inert.
+  expect(appended.focusedId).toBe("q");
+  expect(session.values().q).toBe("abc");
+  expect(session.handle({ type: "char", char: "d" })[0]).toEqual({
+    type: "change",
+    id: "q",
+    value: "abcd",
+  });
+  expect(appended.plain).toContain("intruder");
+
+  // Blanking was not permanent: once the owner is gone the duplicate is live.
+  const removed = fullFrame(session.handle({ type: "remove", target: "bottom" }));
+  expect(removed.focusedId).toBe("q");
+  expect(Object.keys(session.values())).toEqual(["q"]);
+});
+
+test("a later duplicate id becomes addressable once the original is removed", () => {
+  const session = sessionFor(
+    [
+      ':::card{id="first"}',
+      '::metric{id="cpu" value="1%"}',
+      ":::",
+      "",
+      ':::card{id="second"}',
+      "Second",
+      ":::",
+    ].join("\n"),
+  );
+  session.start();
+  session.handle({ type: "append", target: "second", markup: '::metric{id="cpu" value="2%"}' });
+  session.handle({ type: "remove", target: "first" });
+  const updated = fullFrame(session.handle({ type: "update", id: "cpu", props: { value: "99%" } }));
+  expect(updated.plain).toContain("99%");
+});
+
+test("in-process canvas and update commands get the same validation as the wire", () => {
+  const session = sessionFor(
+    '::canvas{id="game" width="8" height="8"}\n\n::metric{id="cpu" value="1%"}',
+  );
+  session.start();
+  for (const ops of [
+    [{ op: "fillRect", x: Number.NaN, y: 0, width: 1, height: 1 }],
+    [{ op: "fillStyle", color: "\x1b[31m" }],
+    [{ op: "explode" }],
+  ]) {
+    const events = session.handle({ type: "canvas", id: "game", ops: ops as never });
+    expect(events.map((event) => event.type)).toEqual(["error", "frame"]);
+  }
+  const notStrings = session.handle({
+    type: "update",
+    id: "cpu",
+    props: { value: 5 as unknown as string },
+  });
+  expect(notStrings.map((event) => event.type)).toEqual(["error", "frame"]);
+  const empty = session.handle({ type: "update", id: "cpu", props: {} });
+  expect(empty[0]).toEqual({
+    type: "error",
+    message: 'update command needs at least one prop in "props"',
+  });
+  expect(empty.map((event) => event.type)).toEqual(["error", "frame"]);
+});

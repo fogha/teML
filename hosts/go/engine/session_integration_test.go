@@ -731,3 +731,111 @@ func TestSilentEngineTimesOutAndClosesChild(t *testing.T) {
 		t.Fatalf("close after timeout: %v", err)
 	}
 }
+
+// spawnStuckEngine starts an "engine" that never reads stdin, so the stdin
+// pipe fills and further writes block.
+func spawnStuckEngine(t *testing.T, writeTimeout time.Duration) *engine.Session {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell script as the engine")
+	}
+	script := filepath.Join(t.TempDir(), "stuck-engine.sh")
+	contents := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo stuck; exit 0; fi\nexec sleep 30\n"
+	if err := os.WriteFile(script, []byte(contents), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	session, err := engine.Spawn(engine.SpawnOptions{
+		ResolveOptions: engine.ResolveOptions{ExplicitPath: script},
+		ViewPath:       testViewPath(t),
+		ReadTimeout:    -1,
+		WriteTimeout:   writeTimeout,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	return session
+}
+
+func sendUntilError(session *engine.Session) error {
+	chunk := protocol.Char(strings.Repeat("x", 60*1024))
+	for {
+		if err := session.Send(chunk); err != nil {
+			return err
+		}
+	}
+}
+
+// Close must not wait for the send lock: a Send blocked on a full pipe would
+// otherwise deadlock a Close issued from another goroutine.
+func TestCloseUnblocksSendStuckOnFullPipe(t *testing.T) {
+	session := spawnStuckEngine(t, -1)
+	sendErr := make(chan error, 1)
+	go func() { sendErr <- sendUntilError(session) }()
+
+	select {
+	case err := <-sendErr:
+		t.Fatalf("send should block on the full pipe, returned %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- session.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close deadlocked behind a blocked Send")
+	}
+	select {
+	case err := <-sendErr:
+		if err == nil {
+			t.Fatal("blocked send returned nil after Close")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked Send was not released by Close")
+	}
+	if err := session.Send(protocol.Exit()); err == nil {
+		t.Fatal("send after close should fail")
+	}
+}
+
+func TestSendTimesOutWhenEngineStopsReadingStdin(t *testing.T) {
+	session := spawnStuckEngine(t, 100*time.Millisecond)
+	result := make(chan error, 1)
+	go func() { result <- sendUntilError(session) }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, engine.ErrWriteTimeout) {
+			t.Fatalf("expected ErrWriteTimeout, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("send never timed out")
+	}
+	if err := session.Send(protocol.Exit()); err == nil {
+		t.Fatal("a write timeout should close the session")
+	}
+}
+
+func TestFutureProtocolMajorIsFatal(t *testing.T) {
+	session, err := engine.Spawn(engine.SpawnOptions{
+		ResolveOptions: engine.ResolveOptions{
+			ExplicitPath: filepath.Join(repoRoot(t), "fixtures", "engine", "fake-engine.mjs"),
+		},
+		ViewPath: "future-major",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	first, err := session.InitialFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = screen.NewBuffer(screen.PreferredPlain).Apply(first)
+	if !errors.Is(err, screen.ErrUnsupportedProtocol) {
+		t.Fatalf("expected ErrUnsupportedProtocol, got %v", err)
+	}
+}

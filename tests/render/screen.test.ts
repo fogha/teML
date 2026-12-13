@@ -47,6 +47,25 @@ describe("screen frames", () => {
     expect(diffFrames(before, after).map((op) => op.type)).toEqual(["clear", "row"]);
   });
 
+  test("a height-only resize performs a full paint", () => {
+    const before = linesToScreen([[{ text: "one", style: {} }]], 5, 3);
+    const after = linesToScreen([[{ text: "one", style: {} }]], 5, 2);
+    expect(diffFrames(before, after).map((op) => op.type)).toEqual(["clear", "row", "row"]);
+  });
+
+  test("a style-only change repaints the row", () => {
+    // Moving focus often changes only the highlight, not the text.
+    const before = linesToScreen([[{ text: "Save", style: {} }]], 5, 1);
+    const after = linesToScreen([[{ text: "Save", style: { bg: "cyan", bold: true } }]], 5, 1);
+    expect(diffFrames(before, after)).toEqual([{ type: "row", row: 0, line: after.lines[0] }]);
+  });
+
+  test("interactive metadata alone does not trigger a repaint", () => {
+    const before = linesToScreen([[{ text: "ok", style: { widgetId: "a" } }]], 3, 1);
+    const after = linesToScreen([[{ text: "ok", style: { widgetId: "b" } }]], 3, 1);
+    expect(diffFrames(before, after)).toEqual([]);
+  });
+
   test("screen operations are encoded through the ANSI backend", () => {
     const frame = linesToScreen([[{ text: "ok", style: {} }]], 4, 1);
     const encoded = encodeScreenOps(diffFrames(null, frame), caps);

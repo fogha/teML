@@ -77,8 +77,9 @@ import type {
   ViewportMeta,
 } from "./protocol.js";
 import {
+  checkCanvasCommand,
   checkMarkupBudget,
-  checkUpdatePropsBudget,
+  checkUpdateCommand,
   ENGINE_CAPABILITIES,
   MAX_DOCUMENT_BLOCKS,
   MAX_MUTATION_TARGET_CHILDREN,
@@ -134,6 +135,8 @@ export class InteractiveSession {
   private focusables: FocusableWidget[];
   private updatables: UpdatableWidget[];
   private mutationTargets: MutationTarget[];
+  /** Which block owns each widget id, so a duplicate never displaces a live widget. */
+  private idOwners: Map<string, Record<string, string>>;
   private focusedId: string | null;
   /** Transient, id-keyed editing/selection state. Consolidated in one object so
    * the session's carry-over and pruning lifecycle is visible in a single
@@ -195,6 +198,7 @@ export class InteractiveSession {
     this.focusables = identity.focusables;
     this.updatables = identity.updatables;
     this.mutationTargets = identity.mutationTargets;
+    this.idOwners = identity.owners;
     this.focusedId = this.focusables[0]?.id ?? null;
     this.markDefaultsUntouched(this.focusables);
     if (opts.frames) {
@@ -349,16 +353,22 @@ export class InteractiveSession {
   }
 
   private handleCanvas(
-    id: string,
-    ops: Parameters<typeof applyCanvasOperations>[1],
+    rawId: string,
+    rawOps: Parameters<typeof applyCanvasOperations>[1],
   ): SessionEvent[] {
+    // Same operation validation as decodeCommand: in-process callers must not
+    // be able to draw NaN rectangles or inject arbitrary fill strings.
+    const checked = checkCanvasCommand(rawId, rawOps);
+    if (!checked.ok) return [{ type: "error", message: checked.error }, this.frame()];
+    const { id, ops } = checked;
     const surface = this.canvases().get(id);
     if (!surface) {
       return [{ type: "error", message: `unknown canvas id '${sanitizeLabel(id)}'` }, this.frame()];
     }
     const applied = applyCanvasOperations(surface, ops);
     if (!applied.ok) return [{ type: "error", message: applied.error }, this.frame()];
-    this.layoutCache = undefined;
+    // Only the top-level block holding this canvas needs a new layout.
+    this.markWidgetDirty(id);
     return [this.frame()];
   }
 
@@ -548,20 +558,9 @@ export class InteractiveSession {
         return this.pageViewport(-1);
       case "pageDown":
         return this.pageViewport(1);
-      case "f1":
-      case "f2":
-      case "f3":
-      case "f4":
-      case "f5":
-      case "f6":
-      case "f7":
-      case "f8":
-      case "f9":
-      case "f10":
-      case "f11":
-      case "f12":
-        return [this.frame()];
       default:
+        // routeKey sends only focus, Escape, and paging keys here; reserved
+        // keys such as f1–f12 are routed to `noop` before reaching this switch.
         return [this.frame()];
     }
   }
@@ -936,7 +935,8 @@ export class InteractiveSession {
       }
       case "input":
         // Enter commits the value (already live via "change" events) and
-        // moves on, rather than submitting — there's no form-grouping concept in v1.
+        // moves on, never submitting: even inside a `:::form`, submission is
+        // an explicit `::button{submit}` activation (see submitForm).
         this.setFocusedId(nextFocusId(this.focusables, this.focusedId ?? undefined) ?? null);
         return [this.frame()];
       case "radio":
@@ -1039,13 +1039,22 @@ export class InteractiveSession {
     return [this.frame()];
   }
 
-  private handleUpdate(id: string, props: Record<string, string>): SessionEvent[] {
+  private handleUpdate(rawId: string, rawProps: Record<string, string>): SessionEvent[] {
+    // In-process callers reach here without decodeCommand, so the wire's
+    // shape/budget checks are repeated with the same messages.
+    const checked = checkUpdateCommand(rawId, rawProps);
+    if (!checked.ok) return [{ type: "error", message: checked.error }, this.frame()];
+    const { id, props } = checked;
     const widget = this.updatables.find((candidate) => candidate.id === id);
     if (!widget) {
       return [{ type: "error", message: `unknown update id '${sanitizeLabel(id)}'` }, this.frame()];
     }
-    const budget = checkUpdatePropsBudget(props);
-    if (!budget.ok) return [{ type: "error", message: budget.error }, this.frame()];
+    if (Object.keys(props).length === 0) {
+      return [
+        { type: "error", message: 'update command needs at least one prop in "props"' },
+        this.frame(),
+      ];
+    }
     const validated = validateUpdateProps(widget, props);
     if (!validated.ok) {
       return [{ type: "error", message: sanitizeLabel(validated.error) }, this.frame()];
@@ -1131,7 +1140,8 @@ export class InteractiveSession {
     this.documentBlockCount = blockCount;
     this.canvasDirty = true;
     const previousRadioPending = new Map(this.widgetState.radioPending);
-    const identity = collectInteractiveWidgets(this.doc, this.diags);
+    const identity = collectInteractiveWidgets(this.doc, this.diags, this.idOwners);
+    this.idOwners = identity.owners;
     const nextFocusables = identity.focusables;
     const previousById = new Map(previousFocusables.map((widget) => [widget.id, widget] as const));
     this.carryWidgetValues(previousFocusables, nextFocusables);
@@ -1140,7 +1150,16 @@ export class InteractiveSession {
     this.focusables = nextFocusables;
     this.updatables = identity.updatables;
     this.mutationTargets = identity.mutationTargets;
-    if (this.focusedId == null || !nextFocusables.some((widget) => widget.id === this.focusedId)) {
+    // Re-home focus only when the focused widget disappeared (or nothing could
+    // be focused before). A null focus the user chose with Escape survives a
+    // mutation, so a streamed append neither steals focus nor scrolls away
+    // from the reading position; a full render still starts focused.
+    const focusIntentionallyCleared =
+      this.focusedId == null && previousFocusables.length > 0 && policy.kind === "mutation";
+    if (
+      !focusIntentionallyCleared &&
+      (this.focusedId == null || !nextFocusables.some((widget) => widget.id === this.focusedId))
+    ) {
       this.focusedId = nextFocusables[0]?.id ?? null;
     }
     if (this.focusedId !== previousFocus || policy.kind === "render" || focusWasVisible)

@@ -1432,3 +1432,34 @@ ${tail}
   const clamped = patchFrameOf(session.handle({ type: "scroll", rows: 10_000 }));
   expect(clamped.patches).toEqual([]);
 });
+
+test("radio selection stops at the first and last options", () => {
+  const source = `:::radio{id="plan" value="free"}
+::option{value="free" label="Free"}
+::option{value="pro" label="Pro"}
+:::
+`;
+  const session = new InteractiveSession(formDoc(source), sessionOptions());
+  session.start();
+  let frame = frameOf(session.handle({ type: "key", key: "down" }));
+  for (let i = 0; i < 3; i++) frame = frameOf(session.handle({ type: "key", key: "down" }));
+  expect(frame.focusedId).toBe("plan");
+  expect(frame.plain).toContain("▸ ( ) Pro");
+  expect(session.handle({ type: "key", key: "enter" })[0]).toEqual({
+    type: "change",
+    id: "plan",
+    value: "pro",
+  });
+
+  // Extra presses past the end must not be remembered: one Up from the
+  // last option reaches the previous one.
+  frame = frameOf(session.handle({ type: "key", key: "up" }));
+  expect(frame.plain).toContain("▸ ( ) Free");
+  for (let i = 0; i < 3; i++) frame = frameOf(session.handle({ type: "key", key: "up" }));
+  expect(frame.plain).toContain("▸ ( ) Free");
+  expect(session.handle({ type: "key", key: "enter" })[0]).toEqual({
+    type: "change",
+    id: "plan",
+    value: "free",
+  });
+});

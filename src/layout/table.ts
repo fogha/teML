@@ -82,18 +82,56 @@ export function columnWidths(
     return widths;
   }
 
-  const widths = minW.map((w) => Math.max(1, w));
-  const sum = () => widths.reduce((a, x) => a + x, 0);
-  while (sum() > available) {
-    const peak = Math.max(...widths);
-    if (peak <= floor) break;
-    let idx = 0;
-    for (let i = 1; i < n; i++) {
-      if (widths[i]! > widths[idx]!) idx = i;
-    }
-    widths[idx]!--;
+  return shrinkWidest(
+    minW.map((w) => Math.max(1, w)),
+    available,
+    floor,
+  ).map((w) => Math.max(1, w));
+}
+
+/**
+ * Repeatedly take one cell from the widest column (lowest index on ties) until
+ * the total fits `target` or every column is at `floor` — computed directly as
+ * a water level instead of one decrement per step, which was O(excess × n) and
+ * quadratic for wide tables. Mutates and returns `widths`.
+ */
+function shrinkWidest(widths: number[], target: number, floor: number): number[] {
+  let total = 0;
+  let peak = 0;
+  for (const w of widths) {
+    total += w;
+    if (w > peak) peak = w;
   }
-  return widths.map((w) => Math.max(1, w));
+  const need = total - target;
+  if (need <= 0 || peak <= floor) return widths;
+  const cut = (level: number): number => {
+    let removed = 0;
+    for (const w of widths) if (w > level) removed += w - level;
+    return removed;
+  };
+  if (cut(floor) <= need) {
+    for (let i = 0; i < widths.length; i++) widths[i] = Math.min(widths[i]!, floor);
+    return widths;
+  }
+  // Smallest level L > floor with cut(L) <= need (cut is non-increasing in L).
+  let lo = floor + 1;
+  let hi = peak;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (cut(mid) <= need) hi = mid;
+    else lo = mid + 1;
+  }
+  const level = lo;
+  let remaining = need - cut(level);
+  for (let i = 0; i < widths.length; i++) widths[i] = Math.min(widths[i]!, level);
+  // The leftover steps each take the first column still at the water level.
+  for (let i = 0; i < widths.length && remaining > 0; i++) {
+    if (widths[i] === level) {
+      widths[i] = level - 1;
+      remaining--;
+    }
+  }
+  return widths;
 }
 
 function measureOpts(opts: LayoutOpts): MeasureOpts {
@@ -169,18 +207,11 @@ function tableRule(
 /** Shrink column content widths until border chrome fits outerW. */
 function enforceViewport(widths: number[], outerW: number, cols: number): number[] {
   const chrome = cols * 3 + 1;
-  const w = widths.map((x) => Math.max(1, x));
-  const total = () => w.reduce((a, x) => a + x, 0) + chrome;
-  while (total() > outerW) {
-    const peak = Math.max(...w);
-    if (peak <= 1) break;
-    let idx = 0;
-    for (let i = 1; i < w.length; i++) {
-      if (w[i]! > w[idx]!) idx = i;
-    }
-    w[idx]!--;
-  }
-  return w;
+  return shrinkWidest(
+    widths.map((x) => Math.max(1, x)),
+    outerW - chrome,
+    1,
+  );
 }
 
 function clampRow(line: Line, outerW: number, indent: number, m: MeasureOpts): Line {
@@ -205,16 +236,22 @@ export function layoutTable(
   const borderStyle = resolveRole(theme, "border", diags);
   const bd = borders(caps);
   const outerW = Math.max(1, width - indent);
-  const cols = Math.max(0, ...b.rows.map((r) => r.cells.length));
+  // Loops rather than Math.max(...spread): a spread of a very large array
+  // overflows the call stack.
+  let cols = 0;
+  for (const r of b.rows) if (r.cells.length > cols) cols = r.cells.length;
   if (cols === 0) return [];
 
-  const cellTextAt = (cells: Inline[][], c: number) => inlineText(cells[c] ?? []);
-  const minW = Array.from({ length: cols }, (_, c) =>
-    Math.max(1, Math.min(...b.rows.map((r) => cellWidth(cellTextAt(r.cells, c), m) || 1))),
-  );
-  const maxW = Array.from({ length: cols }, (_, c) =>
-    Math.max(1, ...b.rows.map((r) => cellWidth(cellTextAt(r.cells, c), m))),
-  );
+  const minW = new Array<number>(cols).fill(Number.POSITIVE_INFINITY);
+  const maxW = new Array<number>(cols).fill(1);
+  for (const r of b.rows) {
+    for (let c = 0; c < cols; c++) {
+      const w = cellWidth(inlineText(r.cells[c] ?? []), m);
+      minW[c] = Math.min(minW[c]!, w || 1);
+      if (w > maxW[c]!) maxW[c] = w;
+    }
+  }
+  for (let c = 0; c < cols; c++) minW[c] = Math.max(1, minW[c]!);
   const chrome = cols * 3 + 1;
   const avail = Math.max(cols, outerW - chrome);
   const widths = enforceViewport(columnWidths(minW, maxW, avail), outerW, cols);
@@ -225,7 +262,8 @@ export function layoutTable(
 
   b.rows.forEach((row, ri) => {
     const perCell = row.cells.map((cell, c) => cellLines(cell, widths[c]!, opts, row.header, m));
-    const rowH = Math.max(1, ...perCell.map((cl) => cl.length));
+    let rowH = 1;
+    for (const cl of perCell) if (cl.length > rowH) rowH = cl.length;
     const alignAt = (c: number): Align => b.align[c] ?? null;
 
     for (let li = 0; li < rowH; li++) {

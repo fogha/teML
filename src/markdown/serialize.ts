@@ -5,14 +5,20 @@ import { inlineText } from "../core/ast.js";
 import type { Diagnostics } from "../core/diagnostics.js";
 import { sanitizeHref, sanitizeText } from "../core/sanitize.js";
 import { isAlertContainer, isShorthandInlineRole } from "../teml/directives.js";
-import { codeFenceLength, serializeCodeSpan, serializeLinkDestination } from "../teml/escape.js";
+import {
+  clampListStart,
+  codeFenceLength,
+  escapeLineStarts,
+  serializeCodeSpan,
+  serializeLinkDestination,
+} from "../teml/escape.js";
 
 function lossy(diags: Diagnostics, message: string): void {
   diags.warnOnce("markdown-lossy-conversion", message);
 }
 
 function escapeMdText(s: string): string {
-  return sanitizeText(s).replace(/([\\`*_{}[\]#+.!|>-])/g, "\\$1");
+  return sanitizeText(s).replace(/([\\`*_{}[\]#+.!|<>&~-])/g, "\\$1");
 }
 
 function serializeMdInline(nodes: Inline[], diags: Diagnostics): string {
@@ -99,7 +105,11 @@ function serializeMdListItem(
 
   for (const b of item.blocks) {
     if (b.type === "list") {
-      lines.push(serializeMdList(b, contentIndent, diags));
+      const nested = serializeMdList(b, contentIndent, diags);
+      // A nested list that opens the item shares the marker's line
+      // ("- - a"); on its own line it would lose the item's marker and
+      // reparse as a sibling of the outer list.
+      lines.push(lines.length === 0 ? pad + marker + nested.slice(contentIndent) : nested);
       continue;
     }
     const body = serializeMdBlock(b, diags);
@@ -110,6 +120,8 @@ function serializeMdListItem(
       lines.push(bodyLines.map((l) => contPad + l).join("\n"));
     }
   }
+  // An empty item still needs its marker, or it vanishes from the list.
+  if (lines.length === 0) return pad + marker.trimEnd();
   return lines.join("\n");
 }
 
@@ -119,7 +131,15 @@ function serializeMdList(
   diags: Diagnostics,
 ): string {
   return b.items
-    .map((item, i) => serializeMdListItem(item, b.ordered, b.start + i, indent, diags))
+    .map((item, i) =>
+      serializeMdListItem(
+        item,
+        b.ordered,
+        clampListStart(b.start, b.items.length) + i,
+        indent,
+        diags,
+      ),
+    )
     .join("\n");
 }
 
@@ -137,7 +157,8 @@ function serializeMdQuote(b: Extract<Block, { type: "quote" }>, diags: Diagnosti
 
 function serializeMdTable(b: Extract<Block, { type: "table" }>, diags: Diagnostics): string {
   const rows = b.rows.map(
-    (r) => "| " + r.cells.map((c) => serializeMdInline(c, diags)).join(" | ") + " |",
+    (r) =>
+      "| " + r.cells.map((c) => serializeMdInline(c, diags).replace(/\n/g, " ")).join(" | ") + " |",
   );
   if (b.rows.length > 0) {
     const cols = b.rows[0].cells.length;
@@ -302,9 +323,9 @@ function serializeEventLeaf(attrs: Record<string, string>, diags: Diagnostics): 
 function serializeMdBlock(b: Block, diags: Diagnostics): string {
   switch (b.type) {
     case "heading":
-      return "#".repeat(b.level) + " " + serializeMdInline(b.children, diags);
+      return "#".repeat(b.level) + " " + serializeMdInline(b.children, diags).replace(/\n/g, " ");
     case "paragraph":
-      return serializeMdInline(b.children, diags);
+      return escapeLineStarts(serializeMdInline(b.children, diags));
     case "thematicBreak":
       return "---";
     case "codeBlock": {
@@ -359,7 +380,10 @@ export function serializeMarkdown(doc: TDoc, diags: Diagnostics): string {
       if (s.length) footnotes.push(s);
       continue;
     }
-    const s = serializeMdBlock(b, diags);
+    // A leading "---" would open YAML frontmatter on reparse and swallow
+    // everything up to the next rule; "***" is the same thematic break.
+    const s =
+      bodyParts.length === 0 && b.type === "thematicBreak" ? "***" : serializeMdBlock(b, diags);
     if (s.length) bodyParts.push(s);
   }
 

@@ -13,10 +13,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::IsTerminal;
 
+use crate::paint::Painter;
 use crate::protocol::{Command, DocFormat, Event, CAPABILITY_SCROLL};
 use crate::screen::{PreferredFrame, ScreenBuffer};
 use crate::session::{Session, SessionError, SessionOptions};
-use crate::terminal::{paint_terminal, CrosstermEvents, TermGuard, TerminalEvents, TerminalInput};
+use crate::terminal::{
+    paint_terminal_frame, CrosstermEvents, TermGuard, TerminalEvents, TerminalInput,
+};
 
 /// Widget values keyed by id. Checkbox values are `"true"` or `"false"`.
 pub type Values = HashMap<String, String>;
@@ -128,9 +131,16 @@ pub fn run<A: App>(options: SessionOptions, app: &mut A) -> Result<Values, Sessi
     let size = crossterm::terminal::size()?;
     let (mut session, mut screen, supports_scroll) = start(options)?;
     let guard = TermGuard::new()?;
-    paint_terminal(&screen)?;
+    let mut painter = Painter::new(Some(usize::from(size.1)));
+    paint_terminal_frame(&mut painter, &screen, None)?;
     let mut input = TerminalInput::new(size, CrosstermEvents, supports_scroll);
-    let outcome = drive(&mut session, &mut screen, &mut input, app, true);
+    let outcome = drive(
+        &mut session,
+        &mut screen,
+        &mut input,
+        app,
+        Some(&mut painter),
+    );
     drop(guard);
     outcome
 }
@@ -145,7 +155,7 @@ pub fn run_headless<A: App, E: TerminalEvents>(
 ) -> Result<Values, SessionError> {
     let (mut session, mut screen, supports_scroll) = start(options)?;
     let mut input = TerminalInput::new(size, events, supports_scroll);
-    drive(&mut session, &mut screen, &mut input, app, false)
+    drive(&mut session, &mut screen, &mut input, app, None)
 }
 
 fn start(options: SessionOptions) -> Result<(Session, ScreenBuffer, bool), SessionError> {
@@ -161,7 +171,7 @@ fn drive<A: App, E: TerminalEvents>(
     screen: &mut ScreenBuffer,
     input: &mut TerminalInput<E>,
     app: &mut A,
-    paint: bool,
+    mut painter: Option<&mut Painter>,
 ) -> Result<Values, SessionError> {
     let mut values = Values::new();
     let mut queued: VecDeque<Command> = VecDeque::new();
@@ -181,19 +191,26 @@ fn drive<A: App, E: TerminalEvents>(
         };
 
         let closing = matches!(command, Command::Exit);
+        if let (Command::Resize { height, .. }, Some(painter)) = (&command, painter.as_deref_mut())
+        {
+            // The engine answers with a full frame; repaint from a cleared
+            // screen and clip to the new height.
+            painter.resize(height.and_then(|rows| usize::try_from(rows).ok()));
+        }
         session.send(&command)?;
         if closing {
             drain_after_exit(session);
             return Ok(values);
         }
 
-        // Every other command ends in exactly one frame.
+        // Every other command ends in exactly one frame. Only that frame, or
+        // an `error` with frame=false, completes it.
         loop {
             match session.next_event()? {
                 Event::Frame(frame) => {
                     screen.apply(&frame)?;
-                    if paint {
-                        paint_terminal(screen)?;
+                    if let Some(painter) = painter.as_deref_mut() {
+                        paint_terminal_frame(painter, screen, Some(&frame))?;
                     }
                     break;
                 }
@@ -235,14 +252,14 @@ fn drive<A: App, E: TerminalEvents>(
                 Event::Unknown { event_type } => {
                     // Forward compatibility: a newer engine may emit an event
                     // type this host does not know. Surface it through the
-                    // same channel as engine errors, and treat it as the
-                    // command's completion — waiting for a frame would block
-                    // forever, because the engine considers the command
-                    // answered. This mirrors the Node host's message.
+                    // same channel as engine errors (the Node host's message)
+                    // and keep reading: semantic events never complete a
+                    // command, so the command's frame still follows. Stopping
+                    // here would read every later frame one command late. The
+                    // per-event read deadline bounds the wait.
                     let message = format!("unrecognized session event '{event_type}'");
                     let mut ctx = context(&values, &mut queued, &mut exit);
                     app.on_error(&message, &mut ctx);
-                    break;
                 }
             }
         }
@@ -511,37 +528,50 @@ mod tests {
     }
 
     // An engine newer than this host may answer a command with an event type
-    // the host does not know and no frame. The loop must surface the event and
-    // complete the command; waiting for a frame would hang forever.
+    // the host does not know, followed by the command's frame. The loop must
+    // surface the event and keep reading through that frame; treating the
+    // unknown event as completion reads every later frame one command late.
     #[test]
-    fn an_unknown_event_completes_the_command_and_surfaces_through_on_error() {
-        #[derive(Default)]
-        struct UnknownRecorder {
-            errors: Vec<String>,
-        }
-
-        impl App for UnknownRecorder {
-            fn on_error(&mut self, message: &str, ctx: &mut Context<'_>) {
-                self.errors.push(message.to_owned());
-                ctx.exit();
-            }
-        }
-
-        let mut recorder = UnknownRecorder::default();
-        let values = run_headless(
-            fake_engine_options("unknown-event"),
-            &mut recorder,
-            ScriptedEvents::typing("x"),
-            (60, 20),
-        )
-        .expect("fake engine session");
+    fn an_unknown_event_is_surfaced_and_the_command_still_waits_for_its_frame() {
+        let mut recorder = Recorder::default();
+        let (session, screen, _) = start(fake_engine_options("unknown-event")).expect("start");
+        let mut session = session;
+        let mut screen = screen;
+        let mut input = TerminalInput::new((60, 20), ScriptedEvents::typing("xy"), false);
+        let error = drive(&mut session, &mut screen, &mut input, &mut recorder, None)
+            .expect_err("the scripted input runs out after two keystrokes");
+        assert!(
+            matches!(&error, SessionError::Io(io) if io.kind() == io::ErrorKind::UnexpectedEof),
+            "{error}"
+        );
 
         assert_eq!(
             recorder.errors,
-            vec!["unrecognized session event 'future-thing'".to_owned()],
-            "the unknown event type must be surfaced, not discarded"
+            vec!["unrecognized session event 'future-thing'".to_owned(); 2],
+            "each unknown event must be surfaced once, not discarded"
         );
-        assert!(values.is_empty());
+        // Both commands consumed their own frame: no frame is left behind for
+        // the next command to misread.
+        assert_eq!(screen.text(), "handled char #2");
+        assert_eq!(screen.last_seq(), 3);
+    }
+
+    #[test]
+    fn a_different_protocol_major_is_fatal() {
+        struct Passive;
+        impl App for Passive {}
+        let error = run_headless(
+            fake_engine_options("future-major"),
+            &mut Passive,
+            ScriptedEvents::typing("x"),
+            (60, 20),
+        )
+        .expect_err("protocol major 2 must be rejected");
+        assert!(
+            matches!(error, SessionError::UnsupportedProtocol(version) if version.major == 2),
+            "{error}"
+        );
+        assert!(error.to_string().contains("unsupported TeML protocol 2."));
     }
 
     #[test]

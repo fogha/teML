@@ -175,3 +175,74 @@ test("plain Markdown with pathologically deep list nesting degrades instead of h
   expect(d.has("pathological-nesting-rejected")).toBe(true);
   expect(doc.blocks).toEqual([{ type: "codeBlock", value: src }]);
 });
+
+test("Markdown frontmatter is stripped and applied as document metadata", () => {
+  const d = new Diagnostics();
+  const doc = parseMarkdown("---\ntitle: Notes\ntheme: mono\n---\n\n# Hello\n", d);
+  expect(doc.meta.title).toBe("Notes");
+  expect(doc.meta.theme).toBe("mono");
+  expect(doc.blocks).toHaveLength(1);
+  expect(doc.blocks[0]).toMatchObject({ type: "heading" });
+  expect(JSON.stringify(doc.blocks)).not.toContain("title:");
+});
+
+test("Markdown: nested link brackets and huge tables fall back to literal text quickly", () => {
+  for (const src of [
+    "[".repeat(20_000) + "x" + "](u)".repeat(20_000),
+    "|a".repeat(8000) + "|\n" + "|-".repeat(8000) + "|\n",
+  ]) {
+    const d = new Diagnostics();
+    const t0 = Date.now();
+    const doc = parseMarkdown(src, d);
+    expect(Date.now() - t0).toBeLessThan(parseGuardBudgetMs(2000));
+    expect(d.has("pathological-brackets-rejected") || d.has("pathological-table-rejected")).toBe(
+      true,
+    );
+    expect(doc.blocks).toEqual([{ type: "codeBlock", value: src }]);
+  }
+});
+
+test("Markdown serializer escapes line starts, raw HTML, references and tildes", () => {
+  for (const value of [
+    "1. not a list",
+    "2) nor this",
+    "> not a quote",
+    "a <b>tag</b>",
+    "AT&T &amp;",
+    "~x~",
+    "one\n- two\n=== three",
+  ]) {
+    const original = normalize({
+      meta: {},
+      blocks: [{ type: "paragraph", children: [{ type: "text", value }] }],
+    });
+    const out = serializeMarkdown(original, new Diagnostics());
+    const reparsed = normalize(parseMarkdown(out, new Diagnostics()));
+    expect(reparsed, `${JSON.stringify(value)} -> ${out}`).toEqual(original);
+  }
+});
+
+test("Markdown list items that open with a nested list, or are empty, keep their markers", () => {
+  for (const source of ["- - a\n- b\n", "1. - a\n2. b\n", "-\n- b\n", "- -\n- b\n"]) {
+    const doc = normalize(parseMarkdown(source, new Diagnostics()));
+    const out = serializeMarkdown(doc, new Diagnostics());
+    expect(out).toBe(source);
+    expect(normalize(parseMarkdown(out, new Diagnostics()))).toEqual(doc);
+  }
+});
+
+test("a Markdown document that opens with a thematic break does not serialize into frontmatter", () => {
+  const doc = normalize(parseMarkdown("***\n\nalpha\n\n---\n\n- beta\n", new Diagnostics()));
+  const out = serializeMarkdown(doc, new Diagnostics());
+  expect(out.startsWith("***")).toBe(true);
+  expect(normalize(parseMarkdown(out, new Diagnostics()))).toEqual(doc);
+});
+
+// Upstream micromark-extension-frontmatter 2.0.0: an unclosed opening "---"
+// fence breaks the block after it, so this list parses as a paragraph. This
+// test documents the bug and starts failing once upstream fixes it; then
+// delete it (and the "***" restriction in the property generators).
+test.fails("upstream: a list after a leading '---' rule parses as a list", () => {
+  const doc = normalize(parseMarkdown("---\n\n- a\n", new Diagnostics()));
+  expect(doc.blocks.map((b) => b.type)).toEqual(["thematicBreak", "list"]);
+});

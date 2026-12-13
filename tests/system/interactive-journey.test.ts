@@ -579,9 +579,15 @@ test("the in-process Node host maps an SGR mouse column to the correct grid butt
   );
   await tick();
 
+  // Full frames are painted row by row with absolute cursor moves (no
+  // newlines, which would scroll a full-height frame), so rebuild the grid
+  // from the `ESC[row;colH` positions.
   const painted = chunks.join("").split("\x1b[2J\x1b[H").at(-1) ?? "";
-  const lines = painted.split("\n");
-  const row = lines.findIndex((line) => line.includes("Right"));
+  const lines: string[] = [];
+  for (const match of painted.matchAll(/\x1b\[(\d+);1H((?:(?!\x1b\[\d+;1H)[\s\S])*)/g)) {
+    lines[Number(match[1]) - 1] = match[2]!;
+  }
+  const row = lines.findIndex((line) => line?.includes("Right"));
   const line = lines[row]!;
   const index = line.indexOf("Right");
   const col = stringWidth(line.slice(0, index));

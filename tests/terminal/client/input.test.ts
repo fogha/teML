@@ -69,4 +69,78 @@ describe("terminal input decoder", () => {
     const decoder = createInputDecoder();
     expect(decoder.push("🙂")).toEqual([{ type: "char", char: "🙂" }]);
   });
+
+  test("consumes private-marker CSI replies instead of stalling the buffer", () => {
+    // A DA reply (`ESC[?1;2c`) used to stop matching at `?` and wedge every
+    // following byte behind it.
+    const decoder = createInputDecoder();
+    expect(decoder.push("\x1b[?1;2")).toEqual([]);
+    expect(decoder.push("cabc")).toEqual([
+      { type: "char", char: "a" },
+      { type: "char", char: "b" },
+      { type: "char", char: "c" },
+    ]);
+    expect(decoder.push("\x1b[>0;95;0c\x1b[Ix")).toEqual([{ type: "char", char: "x" }]);
+  });
+
+  test("a malformed CSI reports Escape and keeps decoding what follows", () => {
+    const decoder = createInputDecoder();
+    expect(decoder.push("\x1b[12\x01z")).toEqual([
+      { type: "key", key: "escape" },
+      { type: "char", char: "\x01" },
+      { type: "char", char: "z" },
+    ]);
+  });
+
+  test("Alt+letter delivers the letter without a stray Escape", () => {
+    const decoder = createInputDecoder();
+    expect(decoder.push("\x1bbword")).toEqual([
+      { type: "char", char: "b" },
+      { type: "char", char: "w" },
+      { type: "char", char: "o" },
+      { type: "char", char: "r" },
+      { type: "char", char: "d" },
+    ]);
+    expect(decoder.push("\x1b\r\x1b\x7f")).toEqual([
+      { type: "key", key: "enter", modifiers: { alt: true } },
+      { type: "key", key: "backspace", modifiers: { alt: true } },
+    ]);
+  });
+
+  test("bracketed paste is literal text even when split across chunks", () => {
+    const decoder = createInputDecoder();
+    expect(decoder.push("\x1b[200~hel")).toEqual([{ type: "char", char: "hel" }]);
+    // Newlines, tabs and escapes inside a paste are content, never keys.
+    expect(decoder.push("lo\r\n\t\x1b[A")).toEqual([{ type: "char", char: "lo\r\n\t\x1b[A" }]);
+    // A partial end marker is held back, and a flush does not end the paste.
+    expect(decoder.push("!\x1b[20")).toEqual([{ type: "char", char: "!" }]);
+    expect(decoder.flush()).toEqual([]);
+    expect(decoder.push("1~\r")).toEqual([{ type: "key", key: "enter" }]);
+  });
+});
+
+test("Shift+Tab (CSI Z) is distinct from Tab", () => {
+  const decoder = createInputDecoder();
+  expect(decoder.push("\t\x1b[Z")).toEqual([
+    { type: "key", key: "tab" },
+    { type: "key", key: "shiftTab" },
+  ]);
+  // With modifiers (Ctrl+Shift+Tab under xterm) it arrives as CSI 1;5 Z.
+  expect(decoder.push("\x1b[1;5Z")).toEqual([
+    { type: "key", key: "shiftTab", modifiers: { ctrl: true } },
+  ]);
+});
+
+test("a UTF-8 character split across reads decodes once, even after an escape-timer flush", () => {
+  const decoder = createInputDecoder();
+  const bytes = Buffer.from("é🙂", "utf8");
+  const events = [
+    ...decoder.push(bytes.subarray(0, 1)),
+    ...decoder.flush(),
+    ...decoder.push(bytes.subarray(1, 4)),
+    ...decoder.flush(),
+    ...decoder.push(bytes.subarray(4)),
+    ...decoder.flush(),
+  ];
+  expect(events.map((e) => (e.type === "char" ? e.char : e.type)).join("")).toBe("é🙂");
 });

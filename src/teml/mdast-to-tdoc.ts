@@ -17,6 +17,7 @@ import type { Align, Block, Inline, ListItem, Meta, RoleStyle, TDoc } from "../c
 import type { Diagnostics } from "../core/diagnostics.js";
 import { sanitizeText } from "../core/sanitize.js";
 import { processHref, type SanitizeOpts } from "../core/href.js";
+import { MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, tableTruncated } from "../core/limits.js";
 import {
   isKnownContainer,
   isKnownInlineDirective,
@@ -255,11 +256,25 @@ function mdToBlock(node: Content, diags: Diagnostics, ctx: ParseContext): Block 
     case "thematicBreak":
       return { type: "thematicBreak" };
     case "table": {
-      const rows = node.children.map((row, i) => ({
-        header: i === 0,
-        cells: row.children.map((cell) => mdToInlines(cell.children, diags, ctx)),
-      }));
-      return { type: "table", align: (node.align ?? []).map(mdAlign), rows };
+      const rows: { header: boolean; cells: Inline[][] }[] = [];
+      let cells = 0;
+      let truncated = false;
+      for (const [i, row] of node.children.entries()) {
+        const width = Math.min(row.children.length, MAX_TABLE_COLUMNS);
+        if (width < row.children.length) truncated = true;
+        if (cells + width > MAX_TABLE_CELLS) {
+          truncated = true;
+          break;
+        }
+        cells += width;
+        rows.push({
+          header: i === 0,
+          cells: row.children.slice(0, width).map((cell) => mdToInlines(cell.children, diags, ctx)),
+        });
+      }
+      if (truncated) tableTruncated(diags, line);
+      const align = (node.align ?? []).slice(0, MAX_TABLE_COLUMNS).map(mdAlign);
+      return { type: "table", align, rows };
     }
     case "containerDirective": {
       const name = node.name;
@@ -326,7 +341,8 @@ export function mdToBlocks(
   return blocks;
 }
 
-const META_STRING_KEYS = new Set(["title", "lang", "base"]);
+const META_STRING_KEYS = new Set(["title", "lang"]);
+const ABSOLUTE_BASE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const FRONTMATTER_THEMES = new Set(["dark", "light", "mono", "auto"]);
 const ROLE_STYLE_KEYS = new Set(["fg", "bg", "bold", "italic", "underline", "strike"]);
 const ANSI_COLORS = new Set([
@@ -440,6 +456,22 @@ export function extractMeta(tree: Root, diags: Diagnostics): Meta {
       }
       continue;
     }
+    if (key === "base") {
+      const base = typeof value === "string" ? sanitizeText(value).trim() : "";
+      // A relative base would resolve against the process working directory,
+      // which the document neither knows nor controls; only absolute bases
+      // (a URL with a scheme, or an absolute path) are meaningful.
+      if (base && (ABSOLUTE_BASE.test(base) || base.startsWith("/"))) {
+        meta.base = base;
+      } else {
+        diags.warn(
+          "frontmatter-base-rejected",
+          "frontmatter base must be an absolute URL or absolute path; ignored",
+          line,
+        );
+      }
+      continue;
+    }
     if (META_STRING_KEYS.has(key)) {
       if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
         (meta as Record<string, string>)[key] = sanitizeText(String(value));
@@ -459,7 +491,9 @@ export function mdastToTDoc(tree: Root, diags: Diagnostics, ctx: ParseContext = 
   const parseCtx: ParseContext = {
     sanitize: {
       ...ctx.sanitize,
-      base: ctx.sanitize?.base ?? meta.base,
+      // The Reader opts out of document-declared bases: it confines navigation
+      // to its own root and must not let frontmatter re-point relative links.
+      base: ctx.sanitize?.base ?? (ctx.sanitize?.ignoreDocumentBase ? undefined : meta.base),
       allowFile: ctx.sanitize?.allowFile,
     },
   };

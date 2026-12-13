@@ -77,7 +77,8 @@ def test_reader_reports_an_oversized_line_and_keeps_the_session_usable(
     event = reader.read_event()
     assert event["type"] == "error"
     assert "exceeds" in event["message"]
-    # The session stays usable: the next command's response still arrives.
+    # The splitter resynchronizes at the next line (the shared transport
+    # contract); `Session` turns the marker into a fatal SessionError.
     assert reader.read_event() == {"ok": 1}
 
 

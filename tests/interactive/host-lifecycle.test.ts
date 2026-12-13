@@ -291,3 +291,73 @@ test("growing and shrinking content moves a wrapped multiline footer without los
   ctx.replace("body", source);
   expect(screen()).toEqual(initial);
 });
+
+test("full mode paints a full-height frame and footer without scrolling", () => {
+  // A trailing newline after a frame that fills the viewport scrolled the
+  // terminal one row per frame, so the top row crept off screen.
+  const source = ["One", "Two", "Three", "Four", "Five"].join("\n\n");
+  const host = app({ mode: "full", footer: "Help" }, source, { columns: 20, rows: 10 });
+  const bytes = host.bytes();
+  expect(bytes).not.toContain("\n");
+  const screen = terminalRows(bytes, 20, 10);
+  expect(screen[0]).toBe("One");
+  expect(screen.filter((line) => line === "Help")).toHaveLength(1);
+  expect(screen.indexOf("Help")).toBeGreaterThan(screen.indexOf("Five"));
+});
+
+test("onKey runs after the key's own command, so its render cannot steal the key", async () => {
+  const log: string[] = [];
+  const host = app({
+    mouse: false,
+    handlers: {
+      onKey(key, _modifiers, ctx) {
+        log.push(`key ${key}`);
+        if (key === "enter") ctx.render('::button{id="delete-all" label="Delete"}', "teml");
+      },
+      onClick(id) {
+        log.push(`click ${id}`);
+      },
+    },
+  });
+  host.input.emit("data", "\r");
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(log).toEqual(["click go", "key enter"]);
+  expect(host.bytes()).toContain("Delete");
+});
+
+test("a resize that bounces back to the in-flight size keeps pointer input alive", async () => {
+  const input = new PassThrough() as PassThrough & Partial<NodeJS.ReadStream>;
+  const output = new PassThrough() as PassThrough & Partial<NodeJS.WriteStream>;
+  Object.assign(input, { isTTY: true, setRawMode: vi.fn() });
+  Object.assign(output, { isTTY: true, columns: 40, rows: 20 });
+  let painted = "";
+  output.on("data", (chunk: Buffer) => {
+    painted += chunk.toString();
+  });
+  const clicks: string[] = [];
+  const done = runInteractiveApp('::button{id="go" label="Go"}', {
+    input,
+    output,
+    format: "teml",
+    handlers: {
+      onClick(id, _values, ctx) {
+        clicks.push(id);
+        ctx.exit();
+      },
+    },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  for (const columns of [50, 60, 50]) {
+    Object.assign(output, { columns });
+    output.emit("resize");
+  }
+  const before = painted.length;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  // The bounce is still repainted, since the terminal may have reflowed.
+  expect(painted.length).toBeGreaterThan(before);
+  input.write("\x1b[<0;3;2M");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await done;
+  expect(clicks).toEqual(["go"]);
+});

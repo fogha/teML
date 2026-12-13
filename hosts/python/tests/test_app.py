@@ -5,11 +5,21 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from teml_host import Context, run_headless
-from teml_host.app import _Handlers, _drive
+import pytest
+
+from teml_host import Context, Session, SessionError, run_headless
+from teml_host.app import _Handlers, _drive, _start
 from teml_host.screen import PreferredFrame, ScreenBuffer
 from teml_host.terminal import ScriptedStdinEvents
-from teml_host.types import ErrorEvent, ExitCommand, ExitEvent, RenderCommand
+from teml_host.types import (
+    CharCommand,
+    Command,
+    ErrorEvent,
+    ExitCommand,
+    ExitEvent,
+    KeyCommand,
+    RenderCommand,
+)
 
 
 def _fake_engine() -> str:
@@ -153,27 +163,68 @@ def test_an_engine_error_completes_the_command_instead_of_blocking() -> None:
     assert values == {}
 
 
-def test_an_unknown_event_completes_the_command_and_surfaces() -> None:
-    """An engine newer than this host may answer a command with an event type
-    the host does not know and no frame. The loop must surface the event and
-    complete the command; waiting for a frame would hang forever. The document
-    name selects the fake engine's scenario."""
+class _ScriptedCommands:
+    def __init__(self, commands: list[Command]) -> None:
+        self._commands = list(commands)
+
+    def next_command(self) -> Command | None:
+        return self._commands.pop(0) if self._commands else ExitCommand()
+
+
+def test_an_unknown_event_is_surfaced_and_the_command_still_waits_for_its_frame() -> None:
+    """An engine newer than this host may emit an event type the host does not
+    know. It is surfaced, but it does not complete the command: the frame that
+    follows does. Stopping at the unknown event would apply every later frame
+    one command late. The document name selects the fake engine's scenario."""
     errors: list[str] = []
+    session = Session.spawn("unknown-event", engine=_fake_engine(), read_timeout=5)
+    with session:
+        screen, _ = _start(session)
+        values = _drive(
+            session,
+            screen,
+            _ScriptedCommands([CharCommand(char="x"), KeyCommand(key="tab")]),
+            _Handlers(on_error=lambda message, ctx: errors.append(message)),
+            do_paint=False,
+        )
 
-    def on_error(message: str, ctx: Context) -> None:
-        errors.append(message)
-        ctx.exit()
+    assert errors == ["unrecognized session event 'future-thing'"] * 2
+    assert screen.text() == "handled key #2"
+    assert screen.last_seq == 3
+    assert values == {}
 
+
+def test_an_unknown_event_without_a_handler_goes_to_stderr(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     values = run_headless(
         "unknown-event",
-        on_error=on_error,
-        events=ScriptedStdinEvents.typing("x"),
+        events=ScriptedStdinEvents.chunks([b"x", b"\x03"]),
         size=(60, 20),
         engine=_fake_engine(),
     )
-
-    assert errors == ["unrecognized session event 'future-thing'"]
     assert values == {}
+    assert capsys.readouterr().err == "unrecognized session event 'future-thing'\n"
+
+
+def test_an_unsupported_protocol_major_is_fatal() -> None:
+    with pytest.raises(SessionError, match="protocol major 2; this host supports major 1"):
+        run_headless(
+            "future-major",
+            events=ScriptedStdinEvents.typing("x"),
+            size=(60, 20),
+            engine=_fake_engine(),
+        )
+
+
+def test_an_oversized_engine_event_is_fatal() -> None:
+    with pytest.raises(SessionError, match="exceeds the 8388608-byte limit"):
+        run_headless(
+            "oversized-event",
+            events=ScriptedStdinEvents.typing("x"),
+            size=(60, 20),
+            engine=_fake_engine(),
+        )
 
 
 def test_a_submit_event_dispatches_on_submit_with_form_and_values() -> None:

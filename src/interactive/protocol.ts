@@ -280,6 +280,89 @@ export function checkUpdatePropsBudget(
   return { ok: true };
 }
 
+type CheckFailure = { ok: false; error: string };
+
+/**
+ * Shape and budget checks for `update`, shared by `decodeCommand` and the
+ * session so the in-process `ctx.update` path rejects exactly what the wire
+ * rejects. Empty `props` is deliberately *not* a shape error: the protocol
+ * treats it as a semantic rejection (error plus unchanged frame), which the
+ * session reports.
+ */
+export function checkUpdateCommand(
+  id: unknown,
+  props: unknown,
+): { ok: true; id: string; props: Record<string, string> } | CheckFailure {
+  if (typeof id !== "string" || id.trim() === "") {
+    return { ok: false, error: 'update command needs a non-empty "id" string' };
+  }
+  if (props === null || typeof props !== "object" || Array.isArray(props)) {
+    return { ok: false, error: 'update command needs a "props" object' };
+  }
+  const checked: Record<string, string> = {};
+  for (const [key, value] of Object.entries(props as Record<string, unknown>)) {
+    if (typeof value !== "string") {
+      return { ok: false, error: `update command prop ${JSON.stringify(key)} must be a string` };
+    }
+    checked[key] = value;
+  }
+  const budget = checkUpdatePropsBudget(checked);
+  if (!budget.ok) return budget;
+  return { ok: true, id: id.trim(), props: checked };
+}
+
+export const MAX_CANVAS_OPS = 10_000;
+
+/** Shape checks for `canvas`, shared by `decodeCommand` and the session. An
+ * invalid operation rejects the whole batch before anything is drawn. */
+export function checkCanvasCommand(
+  id: unknown,
+  ops: unknown,
+): { ok: true; id: string; ops: CanvasOperation[] } | CheckFailure {
+  if (typeof id !== "string" || id.trim() === "") {
+    return { ok: false, error: 'canvas command needs a non-empty "id" string' };
+  }
+  if (!Array.isArray(ops) || ops.length > MAX_CANVAS_OPS) {
+    return {
+      ok: false,
+      error: `canvas command needs an ops array with at most ${MAX_CANVAS_OPS} entries`,
+    };
+  }
+  const checked: CanvasOperation[] = [];
+  for (const raw of ops as unknown[]) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      return { ok: false, error: "canvas operation must be an object" };
+    }
+    const operation = raw as Record<string, unknown>;
+    if (operation.op === "clear") {
+      checked.push({ op: "clear" });
+    } else if (operation.op === "fillStyle") {
+      if (typeof operation.color !== "string" || !/^#[0-9a-fA-F]{6}$/.test(operation.color)) {
+        return { ok: false, error: "fillStyle needs a #RRGGBB color" };
+      }
+      checked.push({ op: "fillStyle", color: operation.color as `#${string}` });
+    } else if (operation.op === "fillRect") {
+      const values = [operation.x, operation.y, operation.width, operation.height];
+      if (values.some((value) => typeof value !== "number" || !Number.isFinite(value))) {
+        return { ok: false, error: "fillRect needs finite numeric x, y, width, and height" };
+      }
+      if ((operation.width as number) < 0 || (operation.height as number) < 0) {
+        return { ok: false, error: "fillRect width and height must be non-negative" };
+      }
+      checked.push({
+        op: "fillRect",
+        x: operation.x as number,
+        y: operation.y as number,
+        width: operation.width as number,
+        height: operation.height as number,
+      });
+    } else {
+      return { ok: false, error: `unknown canvas operation ${JSON.stringify(operation.op)}` };
+    }
+  }
+  return { ok: true, id: id.trim(), ops: checked };
+}
+
 export function protocolMetadata(): ProtocolMetadata {
   return {
     protocol: { ...PROTOCOL_VERSION },
@@ -364,10 +447,12 @@ export function decodeCommand(line: string): DecodeResult {
       }
       return {
         ok: true,
+        // An omitted mode stays omitted: the session defaults it on acceptance,
+        // and a rejection must not report a "full" the host never asked for.
         command: {
           type: "configure",
           frames: obj.frames as FrameFormat,
-          mode: (obj.mode as FrameMode | undefined) ?? "full",
+          ...(obj.mode !== undefined ? { mode: obj.mode as FrameMode } : {}),
         },
       };
 
@@ -500,31 +585,12 @@ export function decodeCommand(line: string): DecodeResult {
     }
 
     case "update": {
-      if (typeof obj.id !== "string" || obj.id.trim() === "") {
-        return {
-          ok: false,
-          error: 'update command needs a non-empty "id" string',
-        };
-      }
-      if (obj.props === null || typeof obj.props !== "object" || Array.isArray(obj.props)) {
-        return { ok: false, error: 'update command needs a "props" object' };
-      }
-      const props: Record<string, string> = {};
-      for (const [key, value] of Object.entries(obj.props as Record<string, unknown>)) {
-        if (typeof value !== "string") {
-          return {
-            ok: false,
-            error: `update command prop ${JSON.stringify(key)} must be a string`,
-          };
-        }
-        props[key] = value;
-      }
-      if (Object.keys(props).length === 0) {
-        return { ok: false, error: 'update command needs at least one prop in "props"' };
-      }
-      const budget = checkUpdatePropsBudget(props);
-      if (!budget.ok) return budget;
-      return { ok: true, command: { type: "update", id: obj.id.trim(), props } };
+      const checked = checkUpdateCommand(obj.id, obj.props);
+      if (!checked.ok) return checked;
+      return {
+        ok: true,
+        command: { type: "update", id: checked.id, props: checked.props },
+      };
     }
 
     case "replace":
@@ -565,45 +631,9 @@ export function decodeCommand(line: string): DecodeResult {
       return { ok: true, command: { type: "remove", target: obj.target.trim() } };
 
     case "canvas": {
-      if (typeof obj.id !== "string" || obj.id.trim() === "") {
-        return { ok: false, error: 'canvas command needs a non-empty "id" string' };
-      }
-      if (!Array.isArray(obj.ops) || obj.ops.length > 10_000) {
-        return { ok: false, error: "canvas command needs an ops array with at most 10000 entries" };
-      }
-      const ops: CanvasOperation[] = [];
-      for (const raw of obj.ops) {
-        if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-          return { ok: false, error: "canvas operation must be an object" };
-        }
-        const operation = raw as Record<string, unknown>;
-        if (operation.op === "clear") {
-          ops.push({ op: "clear" });
-        } else if (operation.op === "fillStyle") {
-          if (typeof operation.color !== "string" || !/^#[0-9a-fA-F]{6}$/.test(operation.color)) {
-            return { ok: false, error: "fillStyle needs a #RRGGBB color" };
-          }
-          ops.push({ op: "fillStyle", color: operation.color as `#${string}` });
-        } else if (operation.op === "fillRect") {
-          const values = [operation.x, operation.y, operation.width, operation.height];
-          if (values.some((value) => typeof value !== "number" || !Number.isFinite(value))) {
-            return { ok: false, error: "fillRect needs finite numeric x, y, width, and height" };
-          }
-          if ((operation.width as number) < 0 || (operation.height as number) < 0) {
-            return { ok: false, error: "fillRect width and height must be non-negative" };
-          }
-          ops.push({
-            op: "fillRect",
-            x: operation.x as number,
-            y: operation.y as number,
-            width: operation.width as number,
-            height: operation.height as number,
-          });
-        } else {
-          return { ok: false, error: `unknown canvas operation ${JSON.stringify(operation.op)}` };
-        }
-      }
-      return { ok: true, command: { type: "canvas", id: obj.id.trim(), ops } };
+      const checked = checkCanvasCommand(obj.id, obj.ops);
+      if (!checked.ok) return checked;
+      return { ok: true, command: { type: "canvas", id: checked.id, ops: checked.ops } };
     }
 
     case "exit":

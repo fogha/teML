@@ -87,9 +87,71 @@ function absoluteUrl(href: string): URL | undefined {
   }
 }
 
-function withinRoot(rootPath: string, targetPath: string): boolean {
+/**
+ * True when `targetPath` is `rootPath` or inside it. The check is per path
+ * segment: a sibling named `..notes.md` is inside the root, while `..` and
+ * `../x` are not.
+ */
+export function withinRoot(rootPath: string, targetPath: string): boolean {
   const relative = path.relative(rootPath, targetPath);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  if (path.isAbsolute(relative)) return false;
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`);
+}
+
+/**
+ * Split text into rows of at most `width` code points. When more than
+ * `maxRows` would be needed, the last kept row ends in a visible "…" so a
+ * clipped value can never pass for a complete one.
+ */
+function wrapRows(text: string, width: number, maxRows = Number.POSITIVE_INFINITY): string[] {
+  const chars = Array.from(text);
+  const w = Math.max(2, width);
+  const rows: string[] = [];
+  for (let i = 0; i < chars.length; i += w) rows.push(chars.slice(i, i + w).join(""));
+  if (rows.length === 0) rows.push("");
+  if (rows.length <= maxRows) return rows;
+  const kept = rows.slice(0, Math.max(1, maxRows));
+  const last = Array.from(kept[kept.length - 1]!);
+  kept[kept.length - 1] = `${last.slice(0, w - 1).join("")}…`;
+  return kept;
+}
+
+/**
+ * The external-link confirmation. The destination host is shown on its own
+ * line (in full) before anything else, an embedded `user@` prefix is called
+ * out, and the full URL wraps across rows with an explicit ellipsis if it does
+ * not fit — a long URL can no longer be clipped at the screen edge so that a
+ * benign-looking prefix hides where it really goes.
+ */
+export function confirmExternalLines(href: string, cols: number, bodyRows: number): Line[] {
+  const width = Math.max(2, cols);
+  const lines: Line[] = [[{ text: "Open external link?", style: { bold: true } }]];
+  let url: URL | undefined;
+  try {
+    url = new URL(href);
+  } catch {
+    url = undefined;
+  }
+  if (url && (url.protocol === "http:" || url.protocol === "https:")) {
+    for (const row of wrapRows(`Host: ${url.host}`, width)) {
+      lines.push([{ text: row, style: { bold: true } }]);
+    }
+    if (url.username || url.password) {
+      const warning = `Warning: "${url.username}${url.password ? ":…" : ""}@" is a login name, not the site; this opens ${url.hostname}`;
+      for (const row of wrapRows(warning, width, 3)) {
+        lines.push([{ text: row, style: { bold: true } }]);
+      }
+    }
+  } else if (url) {
+    for (const row of wrapRows(`Type: ${url.protocol.replace(/:$/, "")}`, width)) {
+      lines.push([{ text: row, style: { bold: true } }]);
+    }
+  }
+  const footer: Line[] = [[], [{ text: "Enter: Open   Escape: Cancel (default)", style: {} }]];
+  lines.push([{ text: "URL:", style: {} }]);
+  const urlRows = Math.max(1, bodyRows - lines.length - footer.length);
+  for (const row of wrapRows(href, width, urlRows)) lines.push([{ text: row, style: {} }]);
+  return [...lines, ...footer];
 }
 
 function slug(value: string): string {
@@ -160,8 +222,8 @@ export class ReaderSession {
   private viewport: ViewportSize;
   private readonly caps: Capabilities;
   private readonly allowFileLinks: boolean;
-  private readonly focusStyle: Style;
-  private readonly statusStyle: Style;
+  private focusStyle: Style;
+  private statusStyle: Style;
   private tocIndex = 0;
   private tocOffset = 0;
   private plainLines: string[];
@@ -239,6 +301,13 @@ export class ReaderSession {
   report(message: string): ReaderEffect[] {
     this.model.message = message;
     return [{ type: "warning", message }, this.frameEffect()];
+  }
+
+  /** Adopt the focus/status styles of a newly shown document's theme. Takes
+   * effect with the next frame (the caller's following setDocument). */
+  setStyles(styles: { focusStyle?: Style; statusStyle?: Style }): void {
+    if (styles.focusStyle) this.focusStyle = styles.focusStyle;
+    if (styles.statusStyle) this.statusStyle = styles.statusStyle;
   }
 
   setDocument(
@@ -610,12 +679,11 @@ export class ReaderSession {
 
   private overlayLines(): Line[] | null {
     if (this.model.mode === "confirmExternal") {
-      return [
-        [{ text: "Open external link?", style: { bold: true } }],
-        [{ text: this.model.pendingExternalUrl ?? "", style: {} }],
-        [],
-        [{ text: "Enter: Open   Escape: Cancel (default)", style: {} }],
-      ];
+      return confirmExternalLines(
+        this.model.pendingExternalUrl ?? "",
+        this.viewport.cols,
+        visibleBodyRows(this.viewport),
+      );
     }
     if (this.model.mode === "help") {
       return HELP_LINES.map((text, index) => [{ text, style: index === 0 ? { bold: true } : {} }]);

@@ -54,7 +54,8 @@ const ANSI16_RGB: [number, number, number][] = [
 function hasControlChars(s: string): boolean {
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
-    if (c < 0x20 || c === 0x7f) return true;
+    // C1 controls (0x80–0x9f) include single-byte CSI/OSC/ST in 8-bit terminals.
+    if (c < 0x20 || (c >= 0x7f && c <= 0x9f)) return true;
   }
   return false;
 }
@@ -70,9 +71,11 @@ function colorDist(a: [number, number, number], b: [number, number, number]): nu
 
 function rgbToAnsi256(r: number, g: number, b: number): number {
   if (r === g && g === b) {
-    if (r < 8) return 16;
-    if (r > 248) return 231;
-    return Math.round(((r - 8) / 247) * 24) + 232;
+    // Nearest of cube black (0), the xterm gray ramp 8 + 10k for k = 0..23
+    // (indices 232–255), and cube white (255); cutoffs are the midpoints.
+    if (r < 4) return 16;
+    if (r > 246) return 231;
+    return Math.max(0, Math.min(23, Math.round((r - 8) / 10))) + 232;
   }
   return (
     16 + 36 * Math.round((r / 255) * 5) + 6 * Math.round((g / 255) * 5) + Math.round((b / 255) * 5)
@@ -105,8 +108,13 @@ function colorCode(color: Color, mode: ColorMode, fg: boolean): number[] {
       const n = rgbToAnsi256(r, g, b);
       return fg ? [38, 5, n] : [48, 5, n];
     }
+    // Bright entries use the aixterm 90–97 / 100–107 codes, exactly like the
+    // named bright colors above. Encoding brightness as SGR 1 (bold) would set
+    // an attribute the style diff never tracks, so it would leak onto every
+    // following span, and on a background it would embolden the foreground.
     const n = rgbToAnsi16(r, g, b);
-    return fg ? [30 + (n % 8), ...(n >= 8 ? [1] : [])] : [40 + (n % 8), ...(n >= 8 ? [1] : [])];
+    const base = n < 8 ? 30 + n : 90 + (n - 8);
+    return [fg ? base : base + 10];
   }
   return [];
 }
@@ -207,6 +215,10 @@ export const TERMINAL_CONTROL = {
   altScreenLeave: `${ESC}[?1049l`,
   hideCursor: `${ESC}[?25l`,
   showCursor: `${ESC}[?25h`,
+  /** Bracketed paste (DEC 2004): the terminal wraps pasted text in
+   *  ESC[200~ … ESC[201~ so the input decoder can treat it as literal text. */
+  pasteOn: `${ESC}[?2004h`,
+  pasteOff: `${ESC}[?2004l`,
   eraseBelow: `${ESC}[J`,
   eraseLine: `${ESC}[2K`,
   /** The raw ESC byte itself, for hosts that need to *recognize* incoming

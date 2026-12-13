@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -33,4 +34,18 @@ test("bundledFileExists checks dist paths outside SEA", () => {
   const theme = join(process.cwd(), "dist/terminal/themes/dark.json");
   expect(existsSync(theme), `${theme} is missing; run 'pnpm run build'`).toBe(true);
   expect(bundledFileExists("terminal/themes/dark.json", theme)).toBe(true);
+});
+
+test("built package imports from `node -e`, where a global __filename is '[eval]'", () => {
+  const entry = pathToFileURL(join(process.cwd(), "dist/index.js")).href;
+  const result = spawnSync(
+    process.execPath,
+    [
+      "-e",
+      `import(${JSON.stringify(entry)}).then((m) => process.stdout.write(typeof m.parseTeml))`,
+    ],
+    { encoding: "utf8" },
+  );
+  expect(result.stderr).toBe("");
+  expect(result.stdout).toBe("function");
 });

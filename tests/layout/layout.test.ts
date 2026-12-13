@@ -145,3 +145,37 @@ test("ascii fallback uses + borders", () => {
   expect(out.includes("+")).toBe(true);
   expect(out.includes("┌")).toBe(false);
 });
+
+test("ambiguous-wide terminals get ASCII decorations that stay within the width", () => {
+  const d = doc([
+    { type: "heading", level: 1, children: [text("Title")] },
+    { type: "thematicBreak" },
+    {
+      type: "container",
+      name: "card",
+      attrs: { title: "Box" },
+      children: [{ type: "paragraph", children: [text("hello")] }],
+    },
+    { type: "quote", children: [{ type: "paragraph", children: [text("quoted")] }] },
+    {
+      type: "table",
+      align: [null, null],
+      rows: [
+        { header: true, cells: [[text("a")], [text("b")]] },
+        { header: false, cells: [[text("1")], [text("2")]] },
+      ],
+    },
+  ]);
+  for (const width of [20, 31, 80]) {
+    const lines = layoutDocument(d, {
+      width,
+      theme: loadTheme("dark"),
+      caps: caps({ ambiguousWide: true, width }),
+      diags: new Diagnostics(),
+    });
+    for (const line of lines) {
+      expect(lineWidth(line, { ambiguousWide: true })).toBeLessThanOrEqual(width);
+    }
+    expect(renderPlain(lines)).not.toMatch(/[─-◿]/);
+  }
+});
